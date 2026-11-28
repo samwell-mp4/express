@@ -36,7 +36,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     const [confirmBulkModal, setConfirmBulkModal] = useState<InfobipAccountTemplate[] | null>(null);
 
     // View & Pagination Options
-    const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
+    const [viewMode, setViewMode] = useState<'cards' | 'table'>('table');
     const [dateRange, setDateRange] = useState<DateRangePreset>('all');
     const [startDate, setStartDate] = useState<string>('');
     const [endDate, setEndDate] = useState<string>('');
@@ -497,6 +497,26 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                     {/* View Switcher */}
                     <div style={{ display: 'flex', background: '#f1f5f9', padding: '2px', borderRadius: '6px', border: '1px solid var(--border-subtle)' }}>
                         <button
+                            onClick={() => setViewMode('table')}
+                            style={{
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                padding: '5px 10px',
+                                borderRadius: '4px',
+                                border: 'none',
+                                background: viewMode === 'table' ? '#ffffff' : 'transparent',
+                                color: viewMode === 'table' ? 'var(--text-main)' : 'var(--text-muted)',
+                                fontWeight: viewMode === 'table' ? 600 : 400,
+                                fontSize: '12.5px',
+                                cursor: 'pointer',
+                                boxShadow: viewMode === 'table' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
+                            }}
+                        >
+                            <LayoutList size={13} />
+                            Lista
+                        </button>
+                        <button
                             onClick={() => setViewMode('cards')}
                             style={{
                                 display: 'flex',
@@ -515,26 +535,6 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                         >
                             <LayoutGrid size={13} />
                             Cards
-                        </button>
-                        <button
-                            onClick={() => setViewMode('table')}
-                            style={{
-                                display: 'flex',
-                                alignItems: 'center',
-                                gap: '6px',
-                                padding: '5px 10px',
-                                borderRadius: '4px',
-                                border: 'none',
-                                background: viewMode === 'table' ? '#ffffff' : 'transparent',
-                                color: viewMode === 'table' ? 'var(--text-main)' : 'var(--text-muted)',
-                                fontWeight: viewMode === 'table' ? 600 : 400,
-                                fontSize: '12.5px',
-                                cursor: 'pointer',
-                                boxShadow: viewMode === 'table' ? '0 1px 2px rgba(0,0,0,0.05)' : 'none'
-                            }}
-                        >
-                            <LayoutList size={13} />
-                            Tabela
                         </button>
                     </div>
 
@@ -1585,7 +1585,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                 opacity: isDeletingThis ? 0.5 : 1
                                             }}
                                         >
-                                            <td style={{ padding: '12px' }}>
+                                            <td style={{ padding: '8px 12px' }}>
                                                 <input
                                                     type="checkbox"
                                                     checked={isSelected}
@@ -1594,7 +1594,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                 />
                                             </td>
                                             {/* Nome */}
-                                            <td style={{ padding: '12px 16px', fontWeight: 800, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
+                                            <td style={{ padding: '8px 12px', fontWeight: 700, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
                                                     <span>{t.name}</span>
                                                     <button
@@ -1607,40 +1607,38 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                             </td>
 
                                             {/* Status */}
-                                            <td style={{ padding: '12px 16px', whiteSpace: 'nowrap' }}>
-                                                {t.status === 'APPROVED' && (
+                                            <td style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
+                                                {t.status === 'APPROVED' ? (
                                                     <span className="badge" style={{ background: '#ecfdf5', color: '#059669', border: '1px solid #a7f3d0' }}>
                                                         Aprovado
                                                     </span>
-                                                )}
-                                                {t.status === 'PENDING' && (
+                                                ) : t.status === 'PENDING' ? (
                                                     <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a' }}>
                                                         Pendente
                                                     </span>
-                                                )}
-                                                {t.status === 'REJECTED' && (
+                                                ) : (
                                                     <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
-                                                        Rejeitado
+                                                        {t.status === 'REJECTED' ? 'Rejeitado' : t.status}
                                                     </span>
                                                 )}
                                             </td>
 
                                             {/* Categoria */}
-                                            <td style={{ padding: '12px 16px', whiteSpace: 'nowrap' }}>
+                                            <td style={{ padding: '8px 12px', whiteSpace: 'nowrap' }}>
                                                 <span style={{
                                                     background: '#f1f5f9',
                                                     color: 'var(--text-muted)',
                                                     padding: '2px 7px',
                                                     borderRadius: '6px',
                                                     fontWeight: 700,
-                                                    fontSize: '0.74rem'
+                                                    fontSize: '0.72rem'
                                                 }}>
                                                     {t.category}
                                                 </span>
                                             </td>
 
                                             {/* Conta & Remetente */}
-                                            <td style={{ padding: '12px 16px', whiteSpace: 'nowrap', color: 'var(--text-main)' }}>
+                                            <td style={{ padding: '8px 12px', whiteSpace: 'nowrap', color: 'var(--text-main)' }}>
                                                 <div>{t.businessName || t._account || 'BM do Luiz'}</div>
                                                 {(t._senderFormatted || t._sender) && (
                                                     <button
