@@ -735,6 +735,43 @@ function putJson(host, reqPath, key, bodyData) {
   });
 }
 
+function deleteJson(host, reqPath, key) {
+  return new Promise((resolve, reject) => {
+    const options = {
+      hostname: host,
+      path: reqPath,
+      method: 'DELETE',
+      headers: {
+        'Authorization': `App ${key}`,
+        'Accept': 'application/json'
+      }
+    };
+
+    const req = https.request(options, (resp) => {
+      let data = '';
+      resp.on('data', chunk => data += chunk);
+      resp.on('end', () => {
+        try {
+          const parsed = data ? JSON.parse(data) : {};
+          if (typeof parsed === 'object' && parsed !== null) {
+            parsed.statusCode = resp.statusCode;
+          }
+          resolve(parsed);
+        } catch {
+          resolve({ raw: data, statusCode: resp.statusCode });
+        }
+      });
+    });
+
+    req.on('error', (err) => reject(err));
+    req.setTimeout(15000, () => {
+      req.destroy();
+      reject(new Error('Timeout na comunicação com a API da Infobip'));
+    });
+    req.end();
+  });
+}
+
 function parseJsonBody(req, limitBytes = 50 * 1024 * 1024) {
   return new Promise((resolve, reject) => {
     let body = '';
@@ -3375,6 +3412,144 @@ const server = http.createServer(async (req, res) => {
       return sendError('Parâmetro gid ou all=true obrigatório', 400);
     } catch (err) {
       return sendError(err.message, 500);
+    }
+  }
+
+  // Helper para excluir um template na Infobip (tenta v2 por remetente e fallback v1 por id/nome)
+  async function deleteInfobipTemplate(item) {
+    const templateName = String(item?.name || item?.templateName || '').trim();
+    const templateId = String(item?.id || '').trim();
+    const rawSender = String(item?.sender || item?._sender || '').replace(/\D/g, '');
+
+    if (!templateName && !templateId) {
+      return { ok: false, name: templateName || templateId, error: 'Nome ou ID do template não informado.' };
+    }
+
+    const candidateSenders = new Set();
+    if (rawSender.length >= 8) {
+      candidateSenders.add(rawSender);
+      if (rawSender.length === 10 || rawSender.length === 11) candidateSenders.add('55' + rawSender);
+    }
+
+    let lastError = null;
+    for (const s of candidateSenders) {
+      if (!templateName) break;
+      try {
+        const resDel = await deleteJson(
+          INFOBIP_BASE_URL,
+          `/whatsapp/2/senders/${s}/templates/${encodeURIComponent(templateName)}`,
+          INFOBIP_API_KEY
+        );
+        if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
+          return { ok: true, name: templateName, id: templateId, sender: s };
+        }
+        lastError = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+      } catch (e) {
+        lastError = e.message;
+      }
+    }
+
+    // Fallback: endpoint v1 por ID ou nome, ou remetentes padrão conhecidos
+    const fallbackTargets = [];
+    if (templateId) fallbackTargets.push(`/whatsapp/1/templates/${encodeURIComponent(templateId)}`);
+    if (templateName && templateName !== templateId) fallbackTargets.push(`/whatsapp/1/templates/${encodeURIComponent(templateName)}`);
+    if (templateName) {
+      for (const defSender of ['15559321381', '5511925399038']) {
+        if (!candidateSenders.has(defSender)) {
+          fallbackTargets.push(`/whatsapp/2/senders/${defSender}/templates/${encodeURIComponent(templateName)}`);
+        }
+      }
+    }
+
+    for (const targetPath of fallbackTargets) {
+      try {
+        const resDel = await deleteJson(INFOBIP_BASE_URL, targetPath, INFOBIP_API_KEY);
+        if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
+          return { ok: true, name: templateName || templateId, id: templateId };
+        }
+        lastError = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+      } catch (e) {
+        lastError = e.message;
+      }
+    }
+
+    return { ok: false, name: templateName || templateId, id: templateId, error: lastError || 'Falha ao excluir template na Infobip.' };
+  }
+
+  function clearMetaTemplatesCache() {
+    for (const k of memoryCache.keys()) {
+      if (k.startsWith('meta_templates_')) {
+        memoryCache.delete(k);
+      }
+    }
+  }
+
+  // Excluir Template Individual (DELETE /api/meta-templates)
+  if (pathname === '/api/meta-templates' && req.method === 'DELETE') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req).catch(() => ({}));
+      const item = {
+        id: body.id || urlObj.searchParams.get('id') || '',
+        name: body.name || body.templateName || urlObj.searchParams.get('name') || '',
+        sender: body.sender || body._sender || urlObj.searchParams.get('sender') || ''
+      };
+
+      const result = await deleteInfobipTemplate(item);
+      clearMetaTemplatesCache();
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'DELETE_TEMPLATE', 'meta_templates', { ...item, ok: result.ok }, clientIp);
+
+      if (!result.ok) {
+        return sendError(result.error || 'Não foi possível excluir o template.', 400);
+      }
+      return sendJson({ success: true, deleted: result });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  // Excluir Templates em Massa (POST /api/meta-templates/bulk-delete)
+  if (pathname === '/api/meta-templates/bulk-delete' && req.method === 'POST') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+      if (items.length === 0) {
+        return sendError('Nenhum template informado para exclusão em massa.', 400);
+      }
+
+      const deleted = [];
+      const failed = [];
+      const BATCH_SIZE = 5;
+
+      for (let i = 0; i < items.length; i += BATCH_SIZE) {
+        const batch = items.slice(i, i + BATCH_SIZE);
+        const results = await Promise.all(batch.map(item => deleteInfobipTemplate(item)));
+        for (const r of results) {
+          if (r.ok) deleted.push(r);
+          else failed.push(r);
+        }
+      }
+
+      clearMetaTemplatesCache();
+      await recordAuditLog(
+        currentUser?.id,
+        currentUser?.name,
+        'BULK_DELETE_TEMPLATES',
+        'meta_templates',
+        { requested: items.length, deletedCount: deleted.length, failedCount: failed.length },
+        clientIp
+      );
+
+      return sendJson({
+        success: true,
+        deletedCount: deleted.length,
+        failedCount: failed.length,
+        deleted,
+        failed
+      });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
     }
   }
 

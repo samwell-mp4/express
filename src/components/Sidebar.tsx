@@ -15,7 +15,8 @@ import {
     Send,
     Settings,
     Menu,
-    X
+    X,
+    FileText
 } from 'lucide-react';
 import { RedisQueueStatus, AppTab } from '../types';
 import { safeStorage } from '../services/safeStorage';
@@ -40,6 +41,7 @@ export const Sidebar: React.FC<SidebarProps> = ({
     contactCount,
     wabaCount,
     bmCount = 0,
+    templatesCount = 0,
     onOpenSecurityModal
 }) => {
     // Mobile Drawer State
@@ -298,6 +300,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                             fontWeight: 500
                         }}>
                             Novo
+                        </span>
+                    </button>
+
+                    {/* TAB: TEMPLATES (GERENCIAR E EXCLUIR) */}
+                    <button
+                        className={`sidebar-nav-item ${activeTab === 'templates' ? 'active' : ''}`}
+                        onClick={() => handleTabClick('templates')}
+                    >
+                        <FileText size={16} />
+                        <span style={{ flex: 1 }}>Templates</span>
+                        <span style={{
+                            background: '#fef2f2',
+                            color: '#dc2626',
+                            padding: '1px 6px',
+                            borderRadius: '4px',
+                            fontSize: '11px',
+                            fontWeight: 600
+                        }}>
+                            {templatesCount > 0 ? templatesCount : 'Meta'}
                         </span>
                     </button>
 

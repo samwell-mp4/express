@@ -1,9 +1,10 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
     Search, RefreshCw, Filter, Check, Copy, ExternalLink, Download,
-    LayoutGrid, LayoutList, ShieldCheck, Clock, AlertTriangle,
-    FileText, Smartphone, ArrowRight, Eye, Sparkles, MessageSquare,
-    Share2, CheckCircle2, X, ChevronRight, Tag
+    LayoutGrid, LayoutList, Clock, AlertTriangle,
+    FileText, Smartphone, Eye, MessageSquare,
+    CheckCircle2, X, Tag, Trash2, CheckSquare, Square, Calendar,
+    ChevronLeft, ChevronRight, Sparkles
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { InfobipAccountTemplate } from '../types';
@@ -12,6 +13,10 @@ import { templateService } from '../services/templateService';
 interface TemplateGalleryProps {
     onSelectTemplateForDispatch?: (templateName: string) => void;
 }
+
+type DateRangePreset = 'today' | '7days' | '14days' | '30days' | 'older30' | 'older60' | 'all' | 'custom';
+
+const getTemplateKey = (t: InfobipAccountTemplate) => `${t.name}::${t._sender || t.id || ''}`;
 
 export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     onSelectTemplateForDispatch
@@ -24,15 +29,26 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     const [copiedId, setCopiedId] = useState<string | null>(null);
     const [selectedTemplateForModal, setSelectedTemplateForModal] = useState<InfobipAccountTemplate | null>(null);
 
-    // View Options
+    // Selection & Deletion State
+    const [selectedKeys, setSelectedKeys] = useState<Set<string>>(new Set());
+    const [isDeleting, setIsDeleting] = useState<boolean>(false);
+    const [deletingKey, setDeletingKey] = useState<string | null>(null);
+    const [confirmBulkModal, setConfirmBulkModal] = useState<InfobipAccountTemplate[] | null>(null);
+
+    // View & Pagination Options
     const [viewMode, setViewMode] = useState<'cards' | 'table'>('cards');
-    const [dateRange, setDateRange] = useState<'7days' | '14days' | '30days' | 'all'>('7days');
+    const [dateRange, setDateRange] = useState<DateRangePreset>('all');
+    const [startDate, setStartDate] = useState<string>('');
+    const [endDate, setEndDate] = useState<string>('');
+    const [currentPage, setCurrentPage] = useState<number>(1);
+    const [pageSize, setPageSize] = useState<number>(24);
 
     // Filters
     const [searchQuery, setSearchQuery] = useState<string>('');
     const [filterStatus, setFilterStatus] = useState<string>('ALL');
-    const [filterAccount, setFilterAccount] = useState<string>('ALL');
+    const [filterSenderDropdown, setFilterSenderDropdown] = useState<string>('ALL');
     const [filterCategory, setFilterCategory] = useState<string>('ALL');
+    const [filterFormat, setFilterFormat] = useState<'ALL' | 'MEDIA' | 'TEXT'>('ALL');
 
     // Dedicated Sender Phone Search
     const [senderSearchInput, setSenderSearchInput] = useState<string>('');
@@ -82,30 +98,20 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         setActiveSenderFilter(null);
     };
 
-    // Calculate cutoff date based on dateRange
-    const getCutoffDate = (range: '7days' | '14days' | '30days' | 'all') => {
-        if (range === '7days') return '2026-09-21T00:00:00Z'; // Solicitado: 7 dias a partir de 21/09
-        if (range === '14days') return '2026-09-14T00:00:00Z';
-        if (range === '30days') return '2026-08-28T00:00:00Z';
-        return '2026-01-01T00:00:00Z';
-    };
-
-    // Load templates on mount
+    // Load all recent/historical templates on mount
     useEffect(() => {
         const cached = templateService.getCached();
         setTemplates(cached.templates);
         setLastSyncTime(cached.timestamp);
         setIsLoading(false);
 
-        // Background sync
         syncTemplates(false);
-    }, [dateRange]);
+    }, []);
 
     const syncTemplates = async (showNotification = true) => {
         if (showNotification) setIsLoading(true);
         try {
-            const cutoff = getCutoffDate(dateRange);
-            const res = await templateService.fetchRecentTemplates(cutoff, true);
+            const res = await templateService.fetchRecentTemplates('2025-01-01T00:00:00Z', true);
             setTemplates(res.templates);
             setLastSyncTime(res.timestamp);
             if (showNotification) {
@@ -127,12 +133,27 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         setTimeout(() => setCopiedId(null), 1800);
     };
 
+    // Lista dinâmica de remetentes disponíveis nos templates carregados
+    const availableSenders = useMemo(() => {
+        const map = new Map<string, string>();
+        for (const t of templates) {
+            const clean = (t._sender || '').replace(/\D/g, '');
+            if (clean) {
+                map.set(clean, t._senderFormatted || t._sender || clean);
+            }
+        }
+        return Array.from(map.entries()).map(([value, label]) => ({ value, label }));
+    }, [templates]);
+
     // Filter templates
     const filteredTemplates = useMemo(() => {
-        const cutoffMs = new Date(getCutoffDate(dateRange)).getTime();
+        const now = Date.now();
+        const DAY_MS = 24 * 60 * 60 * 1000;
+        const startMs = startDate ? new Date(`${startDate}T00:00:00`).getTime() : null;
+        const endMs = endDate ? new Date(`${endDate}T23:59:59.999`).getTime() : null;
 
         return templates.filter(t => {
-            // Sender number filter (se ativo, filtra templates vinculados a esse número)
+            // Sender number search (busca dedicada)
             if (activeSenderFilter) {
                 const cleanFilter = activeSenderFilter.replace(/\D/g, '');
                 const tSender = (t._sender || '').replace(/\D/g, '');
@@ -141,26 +162,33 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                     tFormatted.includes(cleanFilter) ||
                     (t.businessName || '').toLowerCase().includes(cleanFilter.toLowerCase()) ||
                     (t.name || '').toLowerCase().includes(cleanFilter.toLowerCase());
-                if (!matchSender) {
-                    return false;
-                }
+                if (!matchSender) return false;
             }
 
-            // Date filter (aplicado na visualização geral)
-            if (!activeSenderFilter) {
-                const itemDate = new Date(t.lastUpdatedAt || t.createdAt || 0).getTime();
-                if (dateRange !== 'all' && itemDate < cutoffMs) {
-                    return false;
-                }
+            // Sender dropdown filter
+            if (filterSenderDropdown !== 'ALL') {
+                const tSender = (t._sender || '').replace(/\D/g, '');
+                if (tSender !== filterSenderDropdown) return false;
+            }
+
+            // Date filter (presets + custom range)
+            const itemDate = new Date(t.lastUpdatedAt || t.createdAt || 0).getTime();
+            if (dateRange === 'today' && itemDate < now - DAY_MS) return false;
+            if (dateRange === '7days' && itemDate < now - 7 * DAY_MS) return false;
+            if (dateRange === '14days' && itemDate < now - 14 * DAY_MS) return false;
+            if (dateRange === '30days' && itemDate < now - 30 * DAY_MS) return false;
+            if (dateRange === 'older30' && itemDate >= now - 30 * DAY_MS) return false;
+            if (dateRange === 'older60' && itemDate >= now - 60 * DAY_MS) return false;
+            if (dateRange === 'custom') {
+                if (startMs !== null && itemDate < startMs) return false;
+                if (endMs !== null && itemDate > endMs) return false;
             }
 
             // Status filter
-            if (filterStatus !== 'ALL' && t.status !== filterStatus) {
-                return false;
-            }
-
-            // Account filter
-            if (filterAccount !== 'ALL' && (t._account || 'BM do Luiz') !== filterAccount) {
+            if (filterStatus === 'REJECTED_GROUP') {
+                const st = (t.status || '').toUpperCase();
+                if (st !== 'REJECTED' && st !== 'DISABLED' && st !== 'PAUSED') return false;
+            } else if (filterStatus !== 'ALL' && t.status !== filterStatus) {
                 return false;
             }
 
@@ -168,6 +196,12 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             if (filterCategory !== 'ALL' && t.category !== filterCategory) {
                 return false;
             }
+
+            // Format filter (Media vs Text)
+            const headerFormat = t.structure?.header?.format;
+            const hasMedia = !!headerFormat && headerFormat !== 'TEXT' && headerFormat !== 'NONE';
+            if (filterFormat === 'MEDIA' && !hasMedia) return false;
+            if (filterFormat === 'TEXT' && hasMedia) return false;
 
             // Search query
             if (searchQuery.trim()) {
@@ -191,7 +225,119 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             const timeB = new Date(b.lastUpdatedAt || b.createdAt || 0).getTime();
             return timeB - timeA;
         });
-    }, [templates, dateRange, filterStatus, filterAccount, filterCategory, searchQuery, activeSenderFilter]);
+    }, [templates, dateRange, startDate, endDate, filterStatus, filterSenderDropdown, filterCategory, filterFormat, searchQuery, activeSenderFilter]);
+
+    // Reset page when filters change
+    useEffect(() => {
+        setCurrentPage(1);
+    }, [dateRange, startDate, endDate, filterStatus, filterSenderDropdown, filterCategory, filterFormat, searchQuery, activeSenderFilter, pageSize]);
+
+    const totalPages = Math.max(1, Math.ceil(filteredTemplates.length / pageSize));
+    const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
+    const paginatedTemplates = useMemo(() => {
+        const start = (safeCurrentPage - 1) * pageSize;
+        return filteredTemplates.slice(start, start + pageSize);
+    }, [filteredTemplates, safeCurrentPage, pageSize]);
+
+    // Selection helpers
+    const toggleSelectTemplate = (t: InfobipAccountTemplate) => {
+        const key = getTemplateKey(t);
+        setSelectedKeys(prev => {
+            const next = new Set(prev);
+            if (next.has(key)) next.delete(key);
+            else next.add(key);
+            return next;
+        });
+    };
+
+    const isAllPageSelected = paginatedTemplates.length > 0 && paginatedTemplates.every(t => selectedKeys.has(getTemplateKey(t)));
+    const toggleSelectPage = () => {
+        setSelectedKeys(prev => {
+            const next = new Set(prev);
+            if (isAllPageSelected) {
+                paginatedTemplates.forEach(t => next.delete(getTemplateKey(t)));
+            } else {
+                paginatedTemplates.forEach(t => next.add(getTemplateKey(t)));
+            }
+            return next;
+        });
+    };
+
+    const selectAllFiltered = () => {
+        setSelectedKeys(new Set(filteredTemplates.map(getTemplateKey)));
+    };
+
+    const selectAllRejectedInView = () => {
+        const rejectedKeys = filteredTemplates
+            .filter(t => ['REJECTED', 'DISABLED', 'PAUSED'].includes((t.status || '').toUpperCase()))
+            .map(getTemplateKey);
+        if (rejectedKeys.length === 0) {
+            showToast('Nenhum template rejeitado/desativado nos filtros atuais.');
+            return;
+        }
+        setSelectedKeys(new Set(rejectedKeys));
+        showToast(`${rejectedKeys.length} template(s) rejeitado(s)/desativado(s) selecionado(s).`);
+    };
+
+    const selectedTemplatesList = useMemo(() => {
+        return templates.filter(t => selectedKeys.has(getTemplateKey(t)));
+    }, [templates, selectedKeys]);
+
+    // Single Delete
+    const handleDeleteSingle = async (t: InfobipAccountTemplate) => {
+        if (!window.confirm(`Deseja excluir permanentemente o template "${t.name}" da Meta/Infobip?`)) {
+            return;
+        }
+        const key = getTemplateKey(t);
+        setDeletingKey(key);
+        try {
+            const res = await templateService.deleteTemplate(t);
+            if (res.success) {
+                setTemplates(prev => prev.filter(item => getTemplateKey(item) !== key));
+                setSelectedKeys(prev => {
+                    const next = new Set(prev);
+                    next.delete(key);
+                    return next;
+                });
+                if (selectedTemplateForModal && getTemplateKey(selectedTemplateForModal) === key) {
+                    setSelectedTemplateForModal(null);
+                }
+                showToast(`✓ Template "${t.name}" excluído com sucesso!`);
+            } else {
+                showToast(`❌ Erro ao excluir "${t.name}": ${res.error || 'Falha na API'}`);
+            }
+        } catch (err: any) {
+            showToast(`❌ Erro ao excluir: ${err.message}`);
+        } finally {
+            setDeletingKey(null);
+        }
+    };
+
+    // Bulk Delete
+    const handleExecuteBulkDelete = async () => {
+        if (!confirmBulkModal || confirmBulkModal.length === 0) return;
+        setIsDeleting(true);
+        try {
+            const res = await templateService.bulkDeleteTemplates(confirmBulkModal);
+            if (res.success) {
+                const deletedNames = new Set((res.deleted || []).map(d => d.name || d.id));
+                setTemplates(prev => prev.filter(t => !deletedNames.has(t.name) && !deletedNames.has(t.id)));
+                setSelectedKeys(new Set());
+                setConfirmBulkModal(null);
+                if (res.failedCount > 0) {
+                    showToast(`⚠️ ${res.deletedCount} excluído(s), ${res.failedCount} falhou(aram).`);
+                } else {
+                    showToast(`✓ ${res.deletedCount} template(s) excluído(s) em massa com sucesso!`);
+                }
+            } else {
+                showToast(`❌ Erro na exclusão em massa: ${res.error || 'Falha na API'}`);
+            }
+        } catch (err: any) {
+            showToast(`❌ Erro: ${err.message}`);
+        } finally {
+            setIsDeleting(false);
+        }
+    };
 
     // Metrics HUD
     const metrics = useMemo(() => {
@@ -278,13 +424,26 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         });
     };
 
-    const hasActiveFilters = searchQuery !== '' || filterStatus !== 'ALL' || filterAccount !== 'ALL' || filterCategory !== 'ALL' || activeSenderFilter !== null;
+    const hasActiveFilters =
+        searchQuery !== '' ||
+        filterStatus !== 'ALL' ||
+        filterSenderDropdown !== 'ALL' ||
+        filterCategory !== 'ALL' ||
+        filterFormat !== 'ALL' ||
+        dateRange !== 'all' ||
+        startDate !== '' ||
+        endDate !== '' ||
+        activeSenderFilter !== null;
 
     const clearFilters = () => {
         setSearchQuery('');
         setFilterStatus('ALL');
-        setFilterAccount('ALL');
+        setFilterSenderDropdown('ALL');
         setFilterCategory('ALL');
+        setFilterFormat('ALL');
+        setDateRange('all');
+        setStartDate('');
+        setEndDate('');
         handleClearSenderFilter();
     };
 
@@ -407,63 +566,137 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 background: '#ffffff',
                 border: '1px solid var(--border-subtle)',
                 borderRadius: '8px',
-                padding: '10px 16px',
+                padding: '12px 16px',
                 display: 'flex',
-                alignItems: 'center',
-                justifyContent: 'space-between',
-                flexWrap: 'wrap',
+                flexDirection: 'column',
                 gap: '10px'
             }}>
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                    <Clock size={14} color="var(--primary-color)" />
-                    <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                        Período:
-                    </span>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '10px' }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <Calendar size={14} color="var(--primary-color)" />
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                            Filtro por Data:
+                        </span>
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                        {[
+                            { id: 'today', label: 'Hoje (24h)', badge: null },
+                            { id: '7days', label: 'Últimos 7 dias', badge: null },
+                            { id: '14days', label: 'Últimos 14 dias', badge: null },
+                            { id: '30days', label: 'Últimos 30 dias', badge: null },
+                            { id: 'older30', label: 'Antigos (> 30d)', badge: 'Limpeza' },
+                            { id: 'older60', label: 'Antigos (> 60d)', badge: 'Limpeza' },
+                            { id: 'all', label: 'Todos', badge: null }
+                        ].map(r => {
+                            const isSelected = dateRange === r.id;
+                            return (
+                                <button
+                                    key={r.id}
+                                    type="button"
+                                    onClick={() => {
+                                        setDateRange(r.id as DateRangePreset);
+                                        if (r.id !== 'custom') {
+                                            setStartDate('');
+                                            setEndDate('');
+                                        }
+                                    }}
+                                    style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '5px',
+                                        padding: '5px 10px',
+                                        borderRadius: '6px',
+                                        border: `1px solid ${isSelected ? 'var(--primary-color)' : 'var(--border-subtle)'}`,
+                                        background: isSelected ? 'var(--primary-light)' : '#ffffff',
+                                        color: isSelected ? 'var(--primary-color)' : 'var(--text-muted)',
+                                        fontWeight: isSelected ? 600 : 400,
+                                        fontSize: '12px',
+                                        cursor: 'pointer',
+                                        transition: 'all 120ms ease'
+                                    }}
+                                >
+                                    <span>{r.label}</span>
+                                    {r.badge && (
+                                        <span style={{
+                                            background: isSelected ? '#dc2626' : '#fef2f2',
+                                            color: isSelected ? '#ffffff' : '#dc2626',
+                                            padding: '1px 5px',
+                                            borderRadius: '4px',
+                                            fontSize: '10px',
+                                            fontWeight: 600
+                                        }}>
+                                            {r.badge}
+                                        </span>
+                                    )}
+                                </button>
+                            );
+                        })}
+                    </div>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
-                    {[
-                        { id: '7days', label: 'Últimos 7 dias (desde 21/09)', badge: 'Solicitado' },
-                        { id: '14days', label: 'Últimos 14 dias', badge: null },
-                        { id: '30days', label: 'Últimos 30 dias', badge: null },
-                        { id: 'all', label: 'Histórico Completo', badge: null }
-                    ].map(r => {
-                        const isSelected = dateRange === r.id;
-                        return (
-                            <button
-                                key={r.id}
-                                onClick={() => setDateRange(r.id as any)}
-                                style={{
-                                    display: 'flex',
-                                    alignItems: 'center',
-                                    gap: '6px',
-                                    padding: '5px 10px',
-                                    borderRadius: '6px',
-                                    border: `1px solid ${isSelected ? 'var(--primary-color)' : 'var(--border-subtle)'}`,
-                                    background: isSelected ? 'var(--primary-light)' : '#ffffff',
-                                    color: isSelected ? 'var(--primary-color)' : 'var(--text-muted)',
-                                    fontWeight: isSelected ? 600 : 400,
-                                    fontSize: '12px',
-                                    cursor: 'pointer',
-                                    transition: 'all 120ms ease'
-                                }}
-                            >
-                                <span>{r.label}</span>
-                                {r.badge && (
-                                    <span style={{
-                                        background: isSelected ? 'var(--primary-color)' : '#e2e8f0',
-                                        color: isSelected ? '#ffffff' : 'var(--text-dim)',
-                                        padding: '1px 5px',
-                                        borderRadius: '4px',
-                                        fontSize: '10px',
-                                        fontWeight: 600
-                                    }}>
-                                        {r.badge}
-                                    </span>
-                                )}
-                            </button>
-                        );
-                    })}
+                {/* Custom Date Inputs */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap', paddingTop: '8px', borderTop: '1px solid #f1f5f9' }}>
+                    <span style={{ fontSize: '12px', color: 'var(--text-muted)', fontWeight: 500 }}>Intervalo Personalizado:</span>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <label style={{ fontSize: '11.5px', color: 'var(--text-dim)' }}>De:</label>
+                        <input
+                            type="date"
+                            value={startDate}
+                            onChange={(e) => {
+                                setStartDate(e.target.value);
+                                setDateRange('custom');
+                            }}
+                            style={{
+                                height: '30px',
+                                padding: '0 8px',
+                                borderRadius: '6px',
+                                border: '1px solid #d1d5db',
+                                fontSize: '12px',
+                                color: 'var(--text-main)'
+                            }}
+                        />
+                    </div>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <label style={{ fontSize: '11.5px', color: 'var(--text-dim)' }}>Até:</label>
+                        <input
+                            type="date"
+                            value={endDate}
+                            onChange={(e) => {
+                                setEndDate(e.target.value);
+                                setDateRange('custom');
+                            }}
+                            style={{
+                                height: '30px',
+                                padding: '0 8px',
+                                borderRadius: '6px',
+                                border: '1px solid #d1d5db',
+                                fontSize: '12px',
+                                color: 'var(--text-main)'
+                            }}
+                        />
+                    </div>
+                    {(startDate || endDate) && (
+                        <button
+                            type="button"
+                            onClick={() => {
+                                setStartDate('');
+                                setEndDate('');
+                                setDateRange('all');
+                            }}
+                            style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#dc2626',
+                                fontSize: '11.5px',
+                                fontWeight: 600,
+                                cursor: 'pointer',
+                                textDecoration: 'underline'
+                            }}
+                        >
+                            Limpar Datas
+                        </button>
+                    )}
                 </div>
             </div>
 
@@ -695,42 +928,154 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             </div>
 
             {/* Smart Filters Bar */}
-            <div className="glass-panel" style={{ padding: '14px 18px', background: '#ffffff', borderRadius: '8px' }}>
-                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: '10px', flexWrap: 'wrap', gap: '8px' }}>
+            <div className="glass-panel" style={{ padding: '14px 18px', background: '#ffffff', borderRadius: '8px', display: 'flex', flexDirection: 'column', gap: '12px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
                     <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
-                        <Filter size={14} color="var(--primary-color)" />
-                        <span style={{ fontSize: '12px', fontWeight: 500, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
-                            Filtros Rápidos &amp; Busca Geral
+                        <Sparkles size={14} color="var(--primary-color)" />
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-muted)', textTransform: 'uppercase', letterSpacing: '0.4px' }}>
+                            Filtros Inteligentes Rápidos &amp; Busca
                         </span>
                     </div>
 
-                    {hasActiveFilters && (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                         <button
-                            onClick={clearFilters}
+                            type="button"
+                            onClick={toggleSelectPage}
                             className="btn-secondary"
-                            style={{
-                                height: '26px',
-                                padding: '0 8px',
-                                fontSize: '11.5px',
-                                color: '#dc2626'
-                            }}
+                            style={{ height: '28px', padding: '0 10px', fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '5px' }}
                         >
-                            Limpar Filtros
+                            {isAllPageSelected ? <CheckSquare size={13} color="var(--primary-color)" /> : <Square size={13} />}
+                            {isAllPageSelected ? 'Desmarcar Página' : `Selecionar Página (${paginatedTemplates.length})`}
                         </button>
-                    )}
+
+                        {filteredTemplates.length > 0 && (
+                            <button
+                                type="button"
+                                onClick={selectAllFiltered}
+                                className="btn-secondary"
+                                style={{ height: '28px', padding: '0 10px', fontSize: '11.5px' }}
+                            >
+                                Selecionar Todos ({filteredTemplates.length})
+                            </button>
+                        )}
+
+                        {metrics.rejected > 0 && (
+                            <button
+                                type="button"
+                                onClick={selectAllRejectedInView}
+                                style={{
+                                    height: '28px',
+                                    padding: '0 10px',
+                                    fontSize: '11.5px',
+                                    fontWeight: 600,
+                                    borderRadius: '6px',
+                                    border: '1px solid #fecaca',
+                                    background: '#fef2f2',
+                                    color: '#dc2626',
+                                    cursor: 'pointer'
+                                }}
+                                title="Seleciona todos os templates rejeitados ou desativados exibidos para exclusão rápida"
+                            >
+                                🚫 Selecionar Rejeitados ({metrics.rejected})
+                            </button>
+                        )}
+
+                        {hasActiveFilters && (
+                            <button
+                                onClick={clearFilters}
+                                className="btn-secondary"
+                                style={{
+                                    height: '28px',
+                                    padding: '0 10px',
+                                    fontSize: '11.5px',
+                                    color: '#dc2626'
+                                }}
+                            >
+                                Limpar Filtros
+                            </button>
+                        )}
+                    </div>
                 </div>
 
-                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: '12px' }}>
+                {/* Quick Filter Chips (1-click) */}
+                <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
+                    <span style={{ fontSize: '11.5px', color: 'var(--text-dim)', fontWeight: 500, marginRight: '2px' }}>Atalhos:</span>
+                    {[
+                        {
+                            label: '🚫 Rejeitados / Desativados',
+                            active: filterStatus === 'REJECTED_GROUP',
+                            onClick: () => setFilterStatus(prev => prev === 'REJECTED_GROUP' ? 'ALL' : 'REJECTED_GROUP'),
+                            activeBg: '#fef2f2', activeColor: '#dc2626', activeBorder: '#fca5a5'
+                        },
+                        {
+                            label: '⏳ Pendentes',
+                            active: filterStatus === 'PENDING',
+                            onClick: () => setFilterStatus(prev => prev === 'PENDING' ? 'ALL' : 'PENDING'),
+                            activeBg: '#fffbeb', activeColor: '#b45309', activeBorder: '#fde68a'
+                        },
+                        {
+                            label: '✅ Aprovados',
+                            active: filterStatus === 'APPROVED',
+                            onClick: () => setFilterStatus(prev => prev === 'APPROVED' ? 'ALL' : 'APPROVED'),
+                            activeBg: '#ecfdf5', activeColor: '#059669', activeBorder: '#a7f3d0'
+                        },
+                        {
+                            label: '📢 Marketing',
+                            active: filterCategory === 'MARKETING',
+                            onClick: () => setFilterCategory(prev => prev === 'MARKETING' ? 'ALL' : 'MARKETING'),
+                            activeBg: '#eff6ff', activeColor: '#1d4ed8', activeBorder: '#bfdbfe'
+                        },
+                        {
+                            label: '🔧 Utilidade',
+                            active: filterCategory === 'UTILITY',
+                            onClick: () => setFilterCategory(prev => prev === 'UTILITY' ? 'ALL' : 'UTILITY'),
+                            activeBg: '#eff6ff', activeColor: '#1d4ed8', activeBorder: '#bfdbfe'
+                        },
+                        {
+                            label: '🖼️ Com Mídia',
+                            active: filterFormat === 'MEDIA',
+                            onClick: () => setFilterFormat(prev => prev === 'MEDIA' ? 'ALL' : 'MEDIA'),
+                            activeBg: '#f5f3ff', activeColor: '#6d28d9', activeBorder: '#ddd6fe'
+                        },
+                        {
+                            label: '📝 Apenas Texto',
+                            active: filterFormat === 'TEXT',
+                            onClick: () => setFilterFormat(prev => prev === 'TEXT' ? 'ALL' : 'TEXT'),
+                            activeBg: '#f8fafc', activeColor: '#334155', activeBorder: '#cbd5e1'
+                        }
+                    ].map((chip, idx) => (
+                        <button
+                            key={idx}
+                            type="button"
+                            onClick={chip.onClick}
+                            style={{
+                                padding: '4px 10px',
+                                borderRadius: '999px',
+                                fontSize: '11.5px',
+                                fontWeight: chip.active ? 700 : 500,
+                                border: `1px solid ${chip.active ? chip.activeBorder : '#e2e8f0'}`,
+                                background: chip.active ? chip.activeBg : '#f8fafc',
+                                color: chip.active ? chip.activeColor : 'var(--text-muted)',
+                                cursor: 'pointer',
+                                transition: 'all 120ms ease'
+                            }}
+                        >
+                            {chip.label}
+                        </button>
+                    ))}
+                </div>
+
+                <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(190px, 1fr))', gap: '10px' }}>
                     {/* Search */}
                     <div style={{ position: 'relative' }}>
                         <Search size={15} style={{ position: 'absolute', left: '12px', top: '50%', transform: 'translateY(-50%)', color: 'var(--text-dim)' }} />
                         <input
                             type="text"
-                            placeholder="Buscar por nome, texto da mensagem, BM..."
+                            placeholder="Buscar por nome, texto, remetente..."
                             value={searchQuery}
                             onChange={(e) => setSearchQuery(e.target.value)}
                             className="input-field"
-                            style={{ paddingLeft: '36px', height: '40px', fontSize: '0.82rem' }}
+                            style={{ paddingLeft: '36px', height: '38px', fontSize: '0.82rem' }}
                         />
                     </div>
 
@@ -740,24 +1085,30 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                             value={filterStatus}
                             onChange={(e) => setFilterStatus(e.target.value)}
                             className="input-field"
-                            style={{ height: '40px', fontSize: '0.82rem', fontWeight: 600 }}
+                            style={{ height: '38px', fontSize: '0.82rem', fontWeight: 600 }}
                         >
                             <option value="ALL">Status: Todos</option>
                             <option value="APPROVED">✅ Aprovados (APPROVED)</option>
                             <option value="PENDING">⏳ Pendentes (PENDING)</option>
-                            <option value="REJECTED">🚫 Rejeitados (REJECTED)</option>
+                            <option value="REJECTED_GROUP">🚫 Rejeitados / Desativados / Pausados</option>
+                            <option value="REJECTED">❌ Somente Rejeitados (REJECTED)</option>
+                            <option value="DISABLED">⛔ Desativados (DISABLED)</option>
+                            <option value="PAUSED">⏸️ Pausados (PAUSED)</option>
                         </select>
                     </div>
 
-                    {/* Account (BM do Luiz only) */}
+                    {/* Remetente */}
                     <div>
                         <select
-                            value={filterAccount}
-                            onChange={(e) => setFilterAccount(e.target.value)}
+                            value={filterSenderDropdown}
+                            onChange={(e) => setFilterSenderDropdown(e.target.value)}
                             className="input-field"
-                            style={{ height: '40px', fontSize: '0.82rem', fontWeight: 600 }}
+                            style={{ height: '38px', fontSize: '0.82rem', fontWeight: 600 }}
                         >
-                            <option value="ALL">Conta Meta Principal (Oficial)</option>
+                            <option value="ALL">Remetente: Todos ({availableSenders.length})</option>
+                            {availableSenders.map(s => (
+                                <option key={s.value} value={s.value}>📱 {s.label}</option>
+                            ))}
                         </select>
                     </div>
 
@@ -767,7 +1118,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                             value={filterCategory}
                             onChange={(e) => setFilterCategory(e.target.value)}
                             className="input-field"
-                            style={{ height: '40px', fontSize: '0.82rem', fontWeight: 600 }}
+                            style={{ height: '38px', fontSize: '0.82rem', fontWeight: 600 }}
                         >
                             <option value="ALL">Categoria: Todas</option>
                             <option value="UTILITY">UTILIDADE (UTILITY)</option>
@@ -775,8 +1126,103 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                             <option value="AUTHENTICATION">AUTENTICAÇÃO</option>
                         </select>
                     </div>
+
+                    {/* Format */}
+                    <div>
+                        <select
+                            value={filterFormat}
+                            onChange={(e) => setFilterFormat(e.target.value as any)}
+                            className="input-field"
+                            style={{ height: '38px', fontSize: '0.82rem', fontWeight: 600 }}
+                        >
+                            <option value="ALL">Formato: Todos</option>
+                            <option value="MEDIA">🖼️ Com Mídia (Imagem/Vídeo/Doc)</option>
+                            <option value="TEXT">📝 Apenas Texto</option>
+                        </select>
+                    </div>
                 </div>
             </div>
+
+            {/* Bulk Actions Toolbar */}
+            {selectedKeys.size > 0 && (
+                <div style={{
+                    position: 'sticky',
+                    top: '10px',
+                    zIndex: 50,
+                    background: '#fef2f2',
+                    border: '1.5px solid #fca5a5',
+                    borderRadius: '8px',
+                    padding: '12px 18px',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '12px',
+                    boxShadow: '0 8px 20px -4px rgba(220, 38, 38, 0.15)'
+                }}>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '10px', flexWrap: 'wrap' }}>
+                        <CheckSquare size={17} color="#dc2626" />
+                        <span style={{ fontSize: '13.5px', fontWeight: 700, color: '#991b1b' }}>
+                            {selectedKeys.size} {selectedKeys.size === 1 ? 'template selecionado' : 'templates selecionados'}
+                        </span>
+                        {selectedKeys.size < filteredTemplates.length && (
+                            <button
+                                type="button"
+                                onClick={selectAllFiltered}
+                                style={{
+                                    background: 'none',
+                                    border: 'none',
+                                    color: '#b91c1c',
+                                    fontSize: '12px',
+                                    fontWeight: 600,
+                                    textDecoration: 'underline',
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                Selecionar todos os {filteredTemplates.length} filtrados
+                            </button>
+                        )}
+                        <button
+                            type="button"
+                            onClick={() => setSelectedKeys(new Set())}
+                            style={{
+                                background: 'none',
+                                border: 'none',
+                                color: '#64748b',
+                                fontSize: '12px',
+                                fontWeight: 600,
+                                cursor: 'pointer'
+                            }}
+                        >
+                            Limpar seleção
+                        </button>
+                    </div>
+
+                    <button
+                        type="button"
+                        disabled={isDeleting}
+                        onClick={() => setConfirmBulkModal(selectedTemplatesList)}
+                        style={{
+                            height: '34px',
+                            padding: '0 16px',
+                            borderRadius: '6px',
+                            border: 'none',
+                            background: '#dc2626',
+                            color: '#ffffff',
+                            fontSize: '12.5px',
+                            fontWeight: 700,
+                            cursor: isDeleting ? 'not-allowed' : 'pointer',
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            boxShadow: '0 2px 6px rgba(220, 38, 38, 0.3)'
+                        }}
+                    >
+                        <Trash2 size={14} />
+                        Excluir em Massa ({selectedKeys.size})
+                    </button>
+                </div>
+            )}
 
             {/* Template Render: Cards or Table */}
             {isLoading && templates.length === 0 ? (
@@ -801,16 +1247,19 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             ) : viewMode === 'cards' ? (
                 /* WHATSAPP CHAT CARDS VIEW */
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(340px, 1fr))', gap: '18px' }}>
-                    {filteredTemplates.map((t) => {
+                    {paginatedTemplates.map((t) => {
+                        const tKey = getTemplateKey(t);
+                        const isSelected = selectedKeys.has(tKey);
+                        const isDeletingThis = deletingKey === tKey;
                         const isApproved = t.status === 'APPROVED';
                         const isPending = t.status === 'PENDING';
-                        const isRejected = t.status === 'REJECTED';
+                        const isRejected = t.status === 'REJECTED' || t.status === 'DISABLED' || t.status === 'PAUSED';
                         const headerFormat = t.structure?.header?.format || null;
                         const buttons = t.structure?.buttons || [];
 
                         return (
                             <div
-                                key={t.id || t.name}
+                                key={tKey}
                                 className="glass-panel"
                                 style={{
                                     padding: '0',
@@ -818,22 +1267,31 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                     flexDirection: 'column',
                                     borderRadius: '8px',
                                     overflow: 'hidden',
-                                    border: '1px solid var(--border-subtle)',
+                                    border: `1.5px solid ${isSelected ? '#dc2626' : 'var(--border-subtle)'}`,
                                     background: '#ffffff',
-                                    transition: 'border-color 120ms ease'
+                                    transition: 'border-color 120ms ease',
+                                    opacity: isDeletingThis ? 0.5 : 1
                                 }}
                             >
                                 {/* Top Header Info */}
                                 <div style={{
                                     padding: '10px 14px',
-                                    background: '#f8fafc',
+                                    background: isSelected ? '#fef2f2' : '#f8fafc',
                                     borderBottom: '1px solid var(--border-subtle)',
                                     display: 'flex',
                                     alignItems: 'center',
                                     justifyContent: 'space-between',
                                     gap: '8px'
                                 }}>
-                                    <div>
+                                    <div style={{ display: 'flex', alignItems: 'flex-start', gap: '8px', minWidth: 0 }}>
+                                        <input
+                                            type="checkbox"
+                                            checked={isSelected}
+                                            onChange={() => toggleSelectTemplate(t)}
+                                            style={{ marginTop: '3px', cursor: 'pointer', accentColor: '#dc2626', width: '15px', height: '15px', flexShrink: 0 }}
+                                            title="Selecionar template para exclusão em massa"
+                                        />
+                                        <div style={{ minWidth: 0 }}>
                                         <div style={{ display: 'flex', alignItems: 'center', gap: '6px', marginBottom: '2px', flexWrap: 'wrap' }}>
                                             <span className="badge" style={{ fontSize: '11px', height: '20px', padding: '0 6px' }}>
                                                 {t.category}
@@ -890,6 +1348,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                 {copiedId === `name_${t.id || t.name}` ? <Check size={12} color="#16a34a" /> : <Copy size={12} />}
                                             </button>
                                         </h4>
+                                    </div>
                                     </div>
 
                                     {/* Status Badge */}
@@ -1060,6 +1519,27 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                         >
                                             <Eye size={13} />
                                         </button>
+                                        <button
+                                            type="button"
+                                            disabled={isDeletingThis}
+                                            onClick={() => handleDeleteSingle(t)}
+                                            style={{
+                                                height: '30px',
+                                                padding: '0 8px',
+                                                fontSize: '12px',
+                                                borderRadius: '6px',
+                                                border: '1px solid #fecaca',
+                                                background: '#fef2f2',
+                                                color: '#dc2626',
+                                                cursor: isDeletingThis ? 'not-allowed' : 'pointer',
+                                                display: 'inline-flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'center'
+                                            }}
+                                            title="Excluir Template na Infobip/Meta"
+                                        >
+                                            <Trash2 size={13} />
+                                        </button>
                                     </div>
                                 </div>
                             </div>
@@ -1073,6 +1553,15 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                         <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
                             <thead>
                                 <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--border-subtle)' }}>
+                                    <th style={{ padding: '14px 12px', width: '36px' }}>
+                                        <input
+                                            type="checkbox"
+                                            checked={isAllPageSelected}
+                                            onChange={toggleSelectPage}
+                                            style={{ cursor: 'pointer', accentColor: '#dc2626' }}
+                                            title="Selecionar página atual"
+                                        />
+                                    </th>
                                     <th style={{ padding: '14px 16px', fontWeight: 800, color: 'var(--text-muted)' }}>Nome do Template</th>
                                     <th style={{ padding: '14px 16px', fontWeight: 800, color: 'var(--text-muted)' }}>Status</th>
                                     <th style={{ padding: '14px 16px', fontWeight: 800, color: 'var(--text-muted)' }}>Categoria</th>
@@ -1083,15 +1572,27 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                 </tr>
                             </thead>
                             <tbody>
-                                {filteredTemplates.map((t, idx) => {
+                                {paginatedTemplates.map((t, idx) => {
+                                    const tKey = getTemplateKey(t);
+                                    const isSelected = selectedKeys.has(tKey);
+                                    const isDeletingThis = deletingKey === tKey;
                                     return (
                                         <tr
-                                            key={t.id || t.name || idx}
+                                            key={tKey || idx}
                                             style={{
                                                 borderBottom: '1px solid #f1f5f9',
-                                                background: idx % 2 === 0 ? '#ffffff' : '#fafafa'
+                                                background: isSelected ? '#fef2f2' : (idx % 2 === 0 ? '#ffffff' : '#fafafa'),
+                                                opacity: isDeletingThis ? 0.5 : 1
                                             }}
                                         >
+                                            <td style={{ padding: '12px' }}>
+                                                <input
+                                                    type="checkbox"
+                                                    checked={isSelected}
+                                                    onChange={() => toggleSelectTemplate(t)}
+                                                    style={{ cursor: 'pointer', accentColor: '#dc2626' }}
+                                                />
+                                            </td>
                                             {/* Nome */}
                                             <td style={{ padding: '12px 16px', fontWeight: 800, color: 'var(--text-main)', whiteSpace: 'nowrap' }}>
                                                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
@@ -1205,6 +1706,27 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                     >
                                                         Detalhes
                                                     </button>
+                                                    <button
+                                                        type="button"
+                                                        disabled={isDeletingThis}
+                                                        onClick={() => handleDeleteSingle(t)}
+                                                        style={{
+                                                            padding: '4px 8px',
+                                                            fontSize: '0.72rem',
+                                                            borderRadius: '6px',
+                                                            border: '1px solid #fecaca',
+                                                            background: '#fef2f2',
+                                                            color: '#dc2626',
+                                                            cursor: isDeletingThis ? 'not-allowed' : 'pointer',
+                                                            display: 'inline-flex',
+                                                            alignItems: 'center',
+                                                            gap: '4px'
+                                                        }}
+                                                        title="Excluir Template"
+                                                    >
+                                                        <Trash2 size={12} />
+                                                        Excluir
+                                                    </button>
                                                 </div>
                                             </td>
                                         </tr>
@@ -1212,6 +1734,156 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                 })}
                             </tbody>
                         </table>
+                    </div>
+                </div>
+            )}
+
+            {/* Pagination Bar */}
+            {filteredTemplates.length > 0 && (
+                <div style={{
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    flexWrap: 'wrap',
+                    gap: '12px',
+                    padding: '12px 18px',
+                    background: '#ffffff',
+                    border: '1px solid var(--border-subtle)',
+                    borderRadius: '8px'
+                }}>
+                    <div style={{ fontSize: '12.5px', color: 'var(--text-muted)' }}>
+                        Exibindo <strong>{(safeCurrentPage - 1) * pageSize + 1}</strong> a <strong>{Math.min(safeCurrentPage * pageSize, filteredTemplates.length)}</strong> de <strong>{filteredTemplates.length}</strong> templates
+                    </div>
+
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                        <button
+                            type="button"
+                            disabled={safeCurrentPage === 1}
+                            onClick={() => setCurrentPage(p => Math.max(1, p - 1))}
+                            className="btn-secondary"
+                            style={{ height: '30px', padding: '0 10px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                        >
+                            <ChevronLeft size={14} /> Anterior
+                        </button>
+                        <span style={{ fontSize: '12px', fontWeight: 600, color: 'var(--text-main)', padding: '0 6px' }}>
+                            Página {safeCurrentPage} de {totalPages}
+                        </span>
+                        <button
+                            type="button"
+                            disabled={safeCurrentPage === totalPages}
+                            onClick={() => setCurrentPage(p => Math.min(totalPages, p + 1))}
+                            className="btn-secondary"
+                            style={{ height: '30px', padding: '0 10px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '4px' }}
+                        >
+                            Próxima <ChevronRight size={14} />
+                        </button>
+                    </div>
+
+                    <select
+                        value={pageSize}
+                        onChange={(e) => setPageSize(Number(e.target.value))}
+                        style={{
+                            height: '30px',
+                            padding: '0 8px',
+                            borderRadius: '6px',
+                            border: '1px solid #cbd5e1',
+                            fontSize: '12px',
+                            background: '#ffffff'
+                        }}
+                    >
+                        <option value={24}>24 por página</option>
+                        <option value={48}>48 por página</option>
+                        <option value={96}>96 por página</option>
+                    </select>
+                </div>
+            )}
+
+            {/* Modal: Confirm Bulk Delete */}
+            {confirmBulkModal && (
+                <div style={{
+                    position: 'fixed',
+                    inset: 0,
+                    background: 'rgba(15, 23, 42, 0.7)',
+                    backdropFilter: 'blur(4px)',
+                    zIndex: 10000,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: '20px'
+                }}>
+                    <div style={{
+                        background: '#ffffff',
+                        borderRadius: '14px',
+                        width: '100%',
+                        maxWidth: '480px',
+                        padding: '24px',
+                        boxShadow: 'var(--shadow-float)'
+                    }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '10px', marginBottom: '12px', color: '#dc2626' }}>
+                            <AlertTriangle size={22} />
+                            <h3 style={{ margin: 0, fontSize: '1.1rem', fontWeight: 800 }}>
+                                Confirmar Exclusão em Massa
+                            </h3>
+                        </div>
+                        <p style={{ fontSize: '0.88rem', color: 'var(--text-muted)', lineHeight: 1.5, marginBottom: '12px' }}>
+                            Você está prestes a excluir permanentemente <strong>{confirmBulkModal.length}</strong> template(s) da sua conta Infobip/Meta. Esta ação não pode ser desfeita.
+                        </p>
+                        <div style={{
+                            maxHeight: '160px',
+                            overflowY: 'auto',
+                            background: '#f8fafc',
+                            border: '1px solid var(--border-subtle)',
+                            borderRadius: '8px',
+                            padding: '10px 12px',
+                            marginBottom: '18px',
+                            fontSize: '0.78rem',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '4px'
+                        }}>
+                            {confirmBulkModal.slice(0, 30).map((t, idx) => (
+                                <div key={idx} style={{ display: 'flex', justifyContent: 'space-between', color: 'var(--text-main)' }}>
+                                    <span style={{ fontWeight: 600 }}>{t.name}</span>
+                                    <span style={{ color: 'var(--text-dim)' }}>{t.status}</span>
+                                </div>
+                            ))}
+                            {confirmBulkModal.length > 30 && (
+                                <div style={{ color: 'var(--text-dim)', fontStyle: 'italic', marginTop: '4px' }}>
+                                    ... e mais {confirmBulkModal.length - 30} template(s).
+                                </div>
+                            )}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px' }}>
+                            <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={() => setConfirmBulkModal(null)}
+                                className="btn-secondary"
+                            >
+                                Cancelar
+                            </button>
+                            <button
+                                type="button"
+                                disabled={isDeleting}
+                                onClick={handleExecuteBulkDelete}
+                                style={{
+                                    padding: '8px 16px',
+                                    borderRadius: '6px',
+                                    border: 'none',
+                                    background: '#dc2626',
+                                    color: '#ffffff',
+                                    fontWeight: 700,
+                                    fontSize: '0.84rem',
+                                    cursor: isDeleting ? 'not-allowed' : 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    gap: '6px'
+                                }}
+                            >
+                                <Trash2 size={14} />
+                                {isDeleting ? 'Excluindo...' : `Sim, Excluir ${confirmBulkModal.length}`}
+                            </button>
+                        </div>
                     </div>
                 </div>
             )}
@@ -1300,24 +1972,46 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                 </div>
                             )}
 
-                            <div style={{ display: 'flex', justifyContent: 'flex-end', gap: '10px', marginTop: '10px' }}>
+                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '10px', marginTop: '10px' }}>
                                 <button
-                                    onClick={() => handleCopy(selectedTemplateForModal.structure?.body?.text || '', 'modal_txt', 'Texto da Mensagem')}
-                                    className="btn-secondary"
+                                    type="button"
+                                    onClick={() => handleDeleteSingle(selectedTemplateForModal)}
+                                    style={{
+                                        padding: '8px 14px',
+                                        borderRadius: '6px',
+                                        border: '1px solid #fecaca',
+                                        background: '#fef2f2',
+                                        color: '#dc2626',
+                                        fontWeight: 600,
+                                        fontSize: '0.82rem',
+                                        cursor: 'pointer',
+                                        display: 'inline-flex',
+                                        alignItems: 'center',
+                                        gap: '6px'
+                                    }}
                                 >
-                                    Copiar Texto
+                                    <Trash2 size={14} />
+                                    Excluir Template
                                 </button>
-                                {onSelectTemplateForDispatch && selectedTemplateForModal.status === 'APPROVED' && (
+                                <div style={{ display: 'flex', gap: '10px' }}>
                                     <button
-                                        onClick={() => {
-                                            onSelectTemplateForDispatch(selectedTemplateForModal.name);
-                                            setSelectedTemplateForModal(null);
-                                        }}
-                                        className="btn-primary"
+                                        onClick={() => handleCopy(selectedTemplateForModal.structure?.body?.text || '', 'modal_txt', 'Texto da Mensagem')}
+                                        className="btn-secondary"
                                     >
-                                        Usar no Disparo
+                                        Copiar Texto
                                     </button>
-                                )}
+                                    {onSelectTemplateForDispatch && selectedTemplateForModal.status === 'APPROVED' && (
+                                        <button
+                                            onClick={() => {
+                                                onSelectTemplateForDispatch(selectedTemplateForModal.name);
+                                                setSelectedTemplateForModal(null);
+                                            }}
+                                            className="btn-primary"
+                                        >
+                                            Usar no Disparo
+                                        </button>
+                                    )}
+                                </div>
                             </div>
                         </div>
                     </div>

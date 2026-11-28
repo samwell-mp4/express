@@ -1,4 +1,5 @@
 import { InfobipAccountTemplate } from '../types';
+import { getStoredAuthToken } from './api';
 
 const STORAGE_KEY = 'plugesales_meta_templates_cache_v3';
 
@@ -579,6 +580,90 @@ export const templateService = {
             templates: matched,
             sender: clean,
             timestamp: cached.timestamp
+        };
+    },
+
+    /**
+     * Exclui um template individual na Infobip/Meta e remove do cache local
+     */
+    async deleteTemplate(template: InfobipAccountTemplate): Promise<{ success: boolean; error?: string }> {
+        const token = getStoredAuthToken();
+        const res = await fetch('/api/meta-templates', {
+            method: 'DELETE',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+            },
+            body: JSON.stringify({
+                id: template.id,
+                name: template.name,
+                sender: template._sender || ''
+            })
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            return { success: false, error: data.error || `Erro HTTP ${res.status}` };
+        }
+
+        const cached = this.getCached();
+        const filtered = cached.templates.filter(
+            t => !(t.name === template.name && (t._sender || '') === (template._sender || ''))
+        );
+        this.saveCached(filtered);
+        return { success: true };
+    },
+
+    /**
+     * Exclui múltiplos templates em massa na Infobip/Meta e remove do cache local
+     */
+    async bulkDeleteTemplates(templates: InfobipAccountTemplate[]): Promise<{
+        success: boolean;
+        deletedCount: number;
+        failedCount: number;
+        deleted: Array<{ name?: string; id?: string }>;
+        failed: Array<{ name?: string; id?: string; error?: string }>;
+        error?: string;
+    }> {
+        const token = getStoredAuthToken();
+        const res = await fetch('/api/meta-templates/bulk-delete', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+            },
+            body: JSON.stringify({
+                items: templates.map(t => ({
+                    id: t.id,
+                    name: t.name,
+                    sender: t._sender || ''
+                }))
+            })
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            return {
+                success: false,
+                deletedCount: 0,
+                failedCount: templates.length,
+                deleted: [],
+                failed: [],
+                error: data.error || `Erro HTTP ${res.status}`
+            };
+        }
+
+        const deletedNames = new Set((data.deleted || []).map((d: any) => d.name || d.id));
+        const cached = this.getCached();
+        const filtered = cached.templates.filter(t => !deletedNames.has(t.name) && !deletedNames.has(t.id));
+        this.saveCached(filtered);
+
+        return {
+            success: true,
+            deletedCount: data.deletedCount || 0,
+            failedCount: data.failedCount || 0,
+            deleted: data.deleted || [],
+            failed: data.failed || []
         };
     }
 };
