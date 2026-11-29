@@ -436,7 +436,7 @@ async function initDB() {
       )
     `);
 
-    // 8. Tabela template_lifecycle_jobs (Monitoramento de Pausados e Auto-Exclusão em 1h)
+    // 8. Tabela template_lifecycle_jobs (Monitoramento de Pausados, Marketing e Auto-Exclusão em 1h)
     await client.query(`
       CREATE TABLE IF NOT EXISTS template_lifecycle_jobs (
         id SERIAL PRIMARY KEY,
@@ -446,6 +446,8 @@ async function initDB() {
         auto_delete_at TIMESTAMPTZ,
         watch_paused BOOLEAN DEFAULT TRUE,
         status TEXT DEFAULT 'ACTIVE',
+        reason TEXT,
+        last_infobip_category TEXT,
         last_infobip_status TEXT,
         last_checked_at TIMESTAMPTZ,
         completed_at TIMESTAMPTZ,
@@ -455,6 +457,8 @@ async function initDB() {
         UNIQUE(template_name, sender)
       )
     `);
+    await client.query(`ALTER TABLE template_lifecycle_jobs ADD COLUMN IF NOT EXISTS reason TEXT;`).catch(() => {});
+    await client.query(`ALTER TABLE template_lifecycle_jobs ADD COLUMN IF NOT EXISTS last_infobip_category TEXT;`).catch(() => {});
 
     // Bootstrap do usuário admin se banco estiver vazio
     const userCheck = await client.query('SELECT id FROM users LIMIT 1');
@@ -1258,6 +1262,78 @@ function clearMetaTemplatesCache() {
   }
 }
 
+async function getAllKnownInfobipSenders() {
+  const cacheKey = 'infobip_all_known_senders_v1';
+  const cached = memoryCache.get(cacheKey);
+  if (cached && (Date.now() - cached.time < 120000)) {
+    return cached.data;
+  }
+
+  const senders = new Set(['15559321381', '5511925399038']);
+  if (process.env.INFOBIP_SENDER) {
+    const envSender = String(process.env.INFOBIP_SENDER).replace(/\D/g, '');
+    if (envSender.length >= 8) senders.add(envSender);
+  }
+  try {
+    const res = await getJson(INFOBIP_BASE_URL, '/whatsapp/1/senders', INFOBIP_API_KEY);
+    const list = Array.isArray(res) ? res : (Array.isArray(res?.senders) ? res.senders : (Array.isArray(res?.results) ? res.results : []));
+    for (const item of list) {
+      const num = String(item?.sender || item?.senderNumber || item?.number || item?.phoneNumber || item || '').replace(/\D/g, '');
+      if (num.length >= 8) senders.add(num);
+    }
+  } catch {}
+
+  if (isPostgresConnected) {
+    try {
+      const { rows } = await pgPool.query(
+        `SELECT DISTINCT sender_phone, sender_number FROM client_submissions WHERE sender_phone IS NOT NULL OR sender_number IS NOT NULL LIMIT 100`
+      );
+      for (const r of rows) {
+        for (const raw of [r.sender_phone, r.sender_number]) {
+          const num = String(raw || '').replace(/\D/g, '');
+          if (num.length >= 8) senders.add(num);
+        }
+      }
+    } catch {}
+  }
+
+  const arr = Array.from(senders);
+  memoryCache.set(cacheKey, { time: Date.now(), data: arr });
+  return arr;
+}
+
+async function findInfobipTemplateOwner(templateName, templateId, rawSender) {
+  const allSenders = await getAllKnownInfobipSenders();
+  const ordered = [];
+  if (rawSender && rawSender.length >= 8) {
+    ordered.push(rawSender);
+    if (rawSender.length === 10 || rawSender.length === 11) ordered.push('55' + rawSender);
+  }
+  for (const s of allSenders) {
+    if (!ordered.includes(s)) ordered.push(s);
+  }
+
+  // Consulta em lotes paralelos de 5 remetentes para localizar exatamente qual WABA/Sender é dono do template
+  for (let i = 0; i < ordered.length; i += 5) {
+    const batch = ordered.slice(i, i + 5);
+    const results = await Promise.all(batch.map(async (s) => {
+      try {
+        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
+        if (resList && Array.isArray(resList.templates)) {
+          const found = resList.templates.find(
+            t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
+          );
+          if (found) return { sender: s, template: found };
+        }
+      } catch {}
+      return null;
+    }));
+    const hit = results.find(Boolean);
+    if (hit) return hit;
+  }
+  return null;
+}
+
 async function deleteInfobipTemplate(item) {
   const templateName = String(item?.name || item?.templateName || '').trim();
   const templateId = String(item?.id || '').trim();
@@ -1291,16 +1367,29 @@ async function deleteInfobipTemplate(item) {
     }
   }
 
+  // Descobre o sender real consultando todos os remetentes cadastrados na Infobip
+  const owner = await findInfobipTemplateOwner(templateName, templateId, rawSender);
+  if (owner && owner.sender) {
+    const targetName = owner.template?.name || templateName;
+    try {
+      const resDel = await deleteJson(
+        INFOBIP_BASE_URL,
+        `/whatsapp/2/senders/${owner.sender}/templates/${encodeURIComponent(targetName)}`,
+        INFOBIP_API_KEY
+      );
+      if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
+        return { ok: true, name: targetName, id: String(owner.template?.id || templateId), sender: owner.sender };
+      }
+      lastError = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+    } catch (e) {
+      lastError = e.message;
+    }
+  }
+
+  // Fallback v1
   const fallbackTargets = [];
   if (templateId) fallbackTargets.push(`/whatsapp/1/templates/${encodeURIComponent(templateId)}`);
   if (templateName && templateName !== templateId) fallbackTargets.push(`/whatsapp/1/templates/${encodeURIComponent(templateName)}`);
-  if (templateName) {
-    for (const defSender of ['15559321381', '5511925399038']) {
-      if (!candidateSenders.has(defSender)) {
-        fallbackTargets.push(`/whatsapp/2/senders/${defSender}/templates/${encodeURIComponent(templateName)}`);
-      }
-    }
-  }
 
   for (const targetPath of fallbackTargets) {
     try {
@@ -1325,30 +1414,14 @@ async function stripMediaAndDeleteInfobipTemplate(item) {
   let category = item?.category || 'UTILITY';
   let resolvedSender = rawSender;
 
-  // Se faltam estrutura ou ID, busca na Infobip antes de editar
-  if ((!structure || !templateId) && templateName) {
-    const sendersToProbe = new Set();
-    if (rawSender.length >= 8) {
-      sendersToProbe.add(rawSender);
-      if (rawSender.length === 10 || rawSender.length === 11) sendersToProbe.add('55' + rawSender);
-    }
-    sendersToProbe.add('15559321381');
-    sendersToProbe.add('5511925399038');
-
-    for (const s of sendersToProbe) {
-      try {
-        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
-        if (resList && Array.isArray(resList.templates)) {
-          const found = resList.templates.find(t => t.name === templateName || String(t.id) === templateId);
-          if (found) {
-            templateId = String(found.id || templateId);
-            structure = found.structure || structure;
-            category = found.category || category;
-            resolvedSender = s;
-            break;
-          }
-        }
-      } catch {}
+  // Se não tem sender válido, estrutura ou ID, descobre dinamicamente via /whatsapp/1/senders
+  if ((!resolvedSender || resolvedSender.length < 8 || !structure || !templateId) && (templateName || templateId)) {
+    const owner = await findInfobipTemplateOwner(templateName, templateId, rawSender);
+    if (owner) {
+      resolvedSender = owner.sender;
+      templateId = String(owner.template?.id || templateId);
+      structure = owner.template?.structure || structure;
+      category = owner.template?.category || category;
     }
   }
 
@@ -1388,7 +1461,7 @@ async function stripMediaAndDeleteInfobipTemplate(item) {
     sender: resolvedSender || rawSender
   });
 
-  return { ...delRes, mediaStripped };
+  return { ...delRes, mediaStripped, sender: delRes.sender || resolvedSender || rawSender };
 }
 
 let isLifecycleWorkerRunning = false;
@@ -1401,9 +1474,7 @@ async function processTemplateLifecycleJobs() {
       `SELECT * FROM template_lifecycle_jobs WHERE status = 'ACTIVE' ORDER BY created_at ASC`
     );
 
-    if (activeJobs.length === 0) return;
-
-    // Coleta remetentes únicos para consultar status atualizado na Infobip
+    // Coleta remetentes únicos para consultar status/categoria atualizados na Infobip
     const sendersToCheck = new Set(['15559321381', '5511925399038']);
     for (const job of activeJobs) {
       const clean = String(job.sender || '').replace(/\D/g, '');
@@ -1411,27 +1482,85 @@ async function processTemplateLifecycleJobs() {
     }
 
     const remoteTemplatesByName = new Map();
-    await Promise.all(Array.from(sendersToCheck).map(async (s) => {
-      try {
-        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
-        if (resList && Array.isArray(resList.templates)) {
-          for (const t of resList.templates) {
-            remoteTemplatesByName.set(t.name, { ...t, _sender: s });
+    await Promise.all([
+      ...Array.from(sendersToCheck).map(async (s) => {
+        try {
+          const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
+          if (resList && Array.isArray(resList.templates)) {
+            for (const t of resList.templates) {
+              remoteTemplatesByName.set(t.name, { ...t, _sender: s });
+            }
           }
+        } catch {}
+      }),
+      (async () => {
+        try {
+          const genRes = await getJson(INFOBIP_BASE_URL, '/whatsapp/1/templates?page=0&size=100', INFOBIP_API_KEY);
+          if (genRes && Array.isArray(genRes.results)) {
+            for (const t of genRes.results) {
+              if (!remoteTemplatesByName.has(t.name)) {
+                remoteTemplatesByName.set(t.name, t);
+              }
+            }
+          }
+        } catch {}
+      })()
+    ]);
+
+    // Detecta TODOS os templates que estão ou viraram MARKETING e agenda exclusão automática (janela de 2 min para sinalização visual)
+    for (const remote of remoteTemplatesByName.values()) {
+      const remoteCategory = String(remote?.category || '').toUpperCase();
+      if (remoteCategory === 'MARKETING' && remote?.name) {
+        const senderStr = String(remote._sender || '').replace(/\D/g, '');
+        const existingRes = await pgPool.query(
+          `SELECT id, status, reason, auto_delete_at FROM template_lifecycle_jobs WHERE template_name = $1 LIMIT 1`,
+          [remote.name]
+        );
+        const existing = existingRes.rows[0];
+        if (!existing) {
+          const marketingDeleteAt = new Date(Date.now() + 2 * 60 * 1000);
+          await pgPool.query(
+            `INSERT INTO template_lifecycle_jobs
+              (template_name, template_id, sender, auto_delete_at, watch_paused, status, reason, last_infobip_category, last_infobip_status, created_by)
+             VALUES ($1, $2, $3, $4, TRUE, 'ACTIVE', 'CONVERTED_TO_MARKETING', 'MARKETING', $5, 'AutoDetector')
+             ON CONFLICT (template_name, sender) DO NOTHING`,
+            [remote.name, String(remote.id || ''), senderStr, marketingDeleteAt, String(remote.status || '').toUpperCase()]
+          ).catch(() => {});
+        } else if (existing.status === 'ACTIVE' && existing.reason !== 'CONVERTED_TO_MARKETING') {
+          const soonestDelete = existing.auto_delete_at && new Date(existing.auto_delete_at).getTime() < Date.now() + 2 * 60 * 1000
+            ? existing.auto_delete_at
+            : new Date(Date.now() + 2 * 60 * 1000);
+          await pgPool.query(
+            `UPDATE template_lifecycle_jobs
+             SET reason = 'CONVERTED_TO_MARKETING', last_infobip_category = 'MARKETING', auto_delete_at = $1
+             WHERE id = $2`,
+            [soonestDelete, existing.id]
+          ).catch(() => {});
         }
-      } catch {}
-    }));
+      }
+    }
+
+    // Recarrega jobs ativos após detecção de MARKETING
+    const { rows: jobsToProcess } = await pgPool.query(
+      `SELECT * FROM template_lifecycle_jobs WHERE status = 'ACTIVE' ORDER BY created_at ASC`
+    );
 
     const nowMs = Date.now();
-    for (const job of activeJobs) {
+    for (const job of jobsToProcess) {
       const remote = remoteTemplatesByName.get(job.template_name);
       const remoteStatus = String(remote?.status || '').toUpperCase();
+      const remoteCategory = String(remote?.category || '').toUpperCase();
       const isPausedStatus = remoteStatus.includes('PAUSED'); // FIRST_PAUSED, SECOND_PAUSED, PAUSED
       const isDueAutoDelete = job.auto_delete_at && new Date(job.auto_delete_at).getTime() <= nowMs;
 
       if ((job.watch_paused && isPausedStatus) || isDueAutoDelete) {
-        const reason = isPausedStatus ? `AUTO_PAUSED_${remoteStatus}` : 'AUTO_DELETE_1H';
-        console.log(`[Lifecycle Worker] Executando ${reason} para template "${job.template_name}"`);
+        const completionReason = isPausedStatus
+          ? `AUTO_PAUSED_${remoteStatus}`
+          : (remoteCategory === 'MARKETING' || job.reason === 'CONVERTED_TO_MARKETING')
+            ? 'AUTO_DELETED_MARKETING'
+            : 'AUTO_DELETE_1H';
+
+        console.log(`[Lifecycle Worker] Executando ${completionReason} para template "${job.template_name}"`);
 
         const result = await stripMediaAndDeleteInfobipTemplate({
           id: remote?.id || job.template_id,
@@ -1444,12 +1573,12 @@ async function processTemplateLifecycleJobs() {
         if (result.ok) {
           await pgPool.query(
             `UPDATE template_lifecycle_jobs
-             SET status = 'COMPLETED', last_infobip_status = $1, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP
-             WHERE id = $2`,
-            [remoteStatus || reason, job.id]
+             SET status = 'COMPLETED', reason = $1, last_infobip_category = COALESCE(NULLIF($2, ''), last_infobip_category), last_infobip_status = $3, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP
+             WHERE id = $4`,
+            [completionReason, remoteCategory, remoteStatus || completionReason, job.id]
           );
           clearMetaTemplatesCache();
-          await recordAuditLog(null, 'LifecycleWorker', reason, 'meta_templates', {
+          await recordAuditLog(null, 'LifecycleWorker', completionReason, 'meta_templates', {
             templateName: job.template_name,
             sender: job.sender,
             mediaStripped: result.mediaStripped
@@ -1457,17 +1586,20 @@ async function processTemplateLifecycleJobs() {
         } else {
           await pgPool.query(
             `UPDATE template_lifecycle_jobs
-             SET last_infobip_status = $1, last_checked_at = CURRENT_TIMESTAMP, error_message = $2
-             WHERE id = $3`,
-            [remoteStatus || job.last_infobip_status, result.error, job.id]
+             SET last_infobip_status = $1, last_infobip_category = COALESCE(NULLIF($2, ''), last_infobip_category), last_checked_at = CURRENT_TIMESTAMP, error_message = $3
+             WHERE id = $4`,
+            [remoteStatus || job.last_infobip_status, remoteCategory, result.error, job.id]
           );
         }
-      } else if (remoteStatus && remoteStatus !== job.last_infobip_status) {
+      } else if ((remoteStatus && remoteStatus !== job.last_infobip_status) || (remoteCategory && remoteCategory !== job.last_infobip_category)) {
         await pgPool.query(
           `UPDATE template_lifecycle_jobs
-           SET last_infobip_status = $1, template_id = COALESCE(NULLIF($2, ''), template_id), last_checked_at = CURRENT_TIMESTAMP
-           WHERE id = $3`,
-          [remoteStatus, String(remote?.id || ''), job.id]
+           SET last_infobip_status = COALESCE(NULLIF($1, ''), last_infobip_status),
+               last_infobip_category = COALESCE(NULLIF($2, ''), last_infobip_category),
+               template_id = COALESCE(NULLIF($3, ''), template_id),
+               last_checked_at = CURRENT_TIMESTAMP
+           WHERE id = $4`,
+          [remoteStatus, remoteCategory, String(remote?.id || ''), job.id]
         );
       } else {
         await pgPool.query(
@@ -1480,7 +1612,7 @@ async function processTemplateLifecycleJobs() {
     // Sincroniza resumo de jobs ativos no Redis
     if (isRedisConnected) {
       const { rows: updatedActive } = await pgPool.query(
-        `SELECT template_name, sender, auto_delete_at, watch_paused, last_infobip_status FROM template_lifecycle_jobs WHERE status = 'ACTIVE'`
+        `SELECT template_name, sender, auto_delete_at, watch_paused, reason, last_infobip_category, last_infobip_status FROM template_lifecycle_jobs WHERE status = 'ACTIVE'`
       );
       await redisClient.set('template_lifecycle_active', JSON.stringify(updatedActive)).catch(() => {});
     }
@@ -3786,24 +3918,33 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
-  // Consultar jobs ativos de auto-exclusão / monitoramento
+  // Consultar jobs ativos e histórico recente de auto-exclusões (Marketing / Pausados / 1h)
   if (pathname === '/api/meta-templates/lifecycle-jobs' && req.method === 'GET') {
     try {
       authenticateToken(req);
-      if (!isPostgresConnected) return sendJson({ success: true, jobs: [] });
-      const { rows } = await pgPool.query(
-        `SELECT id, template_name, template_id, sender, auto_delete_at, watch_paused, status, last_infobip_status, last_checked_at, created_at
-         FROM template_lifecycle_jobs
-         WHERE status = 'ACTIVE'
-         ORDER BY auto_delete_at ASC NULLS LAST, created_at DESC`
-      );
-      return sendJson({ success: true, jobs: rows });
+      if (!isPostgresConnected) return sendJson({ success: true, jobs: [], recentCompleted: [] });
+      const [activeRes, completedRes] = await Promise.all([
+        pgPool.query(
+          `SELECT id, template_name, template_id, sender, auto_delete_at, watch_paused, status, reason, last_infobip_category, last_infobip_status, last_checked_at, created_at
+           FROM template_lifecycle_jobs
+           WHERE status = 'ACTIVE'
+           ORDER BY auto_delete_at ASC NULLS LAST, created_at DESC`
+        ),
+        pgPool.query(
+          `SELECT id, template_name, template_id, sender, status, reason, last_infobip_category, last_infobip_status, completed_at
+           FROM template_lifecycle_jobs
+           WHERE status = 'COMPLETED' AND completed_at >= NOW() - INTERVAL '48 hours'
+           ORDER BY completed_at DESC
+           LIMIT 50`
+        )
+      ]);
+      return sendJson({ success: true, jobs: activeRes.rows, recentCompleted: completedRes.rows });
     } catch (err) {
       return sendError(err.message, err.status || 500);
     }
   }
 
-  // Cancelar auto-exclusão de 1h para um template
+  // Cancelar auto-exclusão (1h ou Marketing) para um template
   if (pathname === '/api/meta-templates/lifecycle-jobs' && req.method === 'DELETE') {
     try {
       authenticateToken(req);
@@ -3815,7 +3956,8 @@ const server = http.createServer(async (req, res) => {
       if (isPostgresConnected) {
         await pgPool.query(
           `UPDATE template_lifecycle_jobs
-           SET auto_delete_at = NULL
+           SET auto_delete_at = NULL,
+               status = CASE WHEN reason = 'CONVERTED_TO_MARKETING' THEN 'CANCELLED' ELSE status END
            WHERE template_name = $1 AND ($2 = '' OR sender = $2)`,
           [name, sender]
         );
@@ -3848,8 +3990,11 @@ const server = http.createServer(async (req, res) => {
             deleted.push(r);
             if (isPostgresConnected && r.name) {
               await pgPool.query(
-                `UPDATE template_lifecycle_jobs SET status = 'COMPLETED', completed_at = CURRENT_TIMESTAMP WHERE template_name = $1`,
-                [r.name]
+                `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, last_infobip_status, completed_at, created_by)
+                 VALUES ($1, $2, $3, 'COMPLETED', $4, 'PAUSED', CURRENT_TIMESTAMP, $5)
+                 ON CONFLICT (template_name, sender)
+                 DO UPDATE SET status = 'COMPLETED', reason = $4, completed_at = CURRENT_TIMESTAMP`,
+                [r.name, String(r.id || ''), String(r.sender || ''), r.mediaStripped ? 'MANUAL_CLEAN_PAUSED_MEDIA_STRIPPED' : 'MANUAL_CLEAN_PAUSED', currentUser?.name || 'Operador']
               ).catch(() => {});
             }
           } else {
@@ -3892,6 +4037,15 @@ const server = http.createServer(async (req, res) => {
       };
 
       const result = await deleteInfobipTemplate(item);
+      if (result.ok && isPostgresConnected && result.name) {
+        await pgPool.query(
+          `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, completed_at, created_by)
+           VALUES ($1, $2, $3, 'COMPLETED', 'MANUAL_DELETE', CURRENT_TIMESTAMP, $4)
+           ON CONFLICT (template_name, sender)
+           DO UPDATE SET status = 'COMPLETED', reason = 'MANUAL_DELETE', completed_at = CURRENT_TIMESTAMP`,
+          [result.name, String(result.id || ''), String(result.sender || ''), currentUser?.name || 'Operador']
+        ).catch(() => {});
+      }
       clearMetaTemplatesCache();
       await recordAuditLog(currentUser?.id, currentUser?.name, 'DELETE_TEMPLATE', 'meta_templates', { ...item, ok: result.ok }, clientIp);
 
@@ -3922,8 +4076,20 @@ const server = http.createServer(async (req, res) => {
         const batch = items.slice(i, i + BATCH_SIZE);
         const results = await Promise.all(batch.map(item => deleteInfobipTemplate(item)));
         for (const r of results) {
-          if (r.ok) deleted.push(r);
-          else failed.push(r);
+          if (r.ok) {
+            deleted.push(r);
+            if (isPostgresConnected && r.name) {
+              await pgPool.query(
+                `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, completed_at, created_by)
+                 VALUES ($1, $2, $3, 'COMPLETED', 'MANUAL_BULK_DELETE', CURRENT_TIMESTAMP, $4)
+                 ON CONFLICT (template_name, sender)
+                 DO UPDATE SET status = 'COMPLETED', reason = 'MANUAL_BULK_DELETE', completed_at = CURRENT_TIMESTAMP`,
+                [r.name, String(r.id || ''), String(r.sender || ''), currentUser?.name || 'Operador']
+              ).catch(() => {});
+            }
+          } else {
+            failed.push(r);
+          }
         }
       }
 
@@ -4028,7 +4194,8 @@ const server = http.createServer(async (req, res) => {
       const cutoffMs = new Date(sinceParam).getTime();
       const allTemplates = [];
 
-      const activeSenders = new Set(['15559321381', '5511925399038']);
+      const allKnownSenders = await getAllKnownInfobipSenders();
+      const activeSenders = new Set(allKnownSenders);
       if (knownSendersParam) {
         knownSendersParam.split(',').forEach(s => {
           const clean = s.replace(/\D/g, '');

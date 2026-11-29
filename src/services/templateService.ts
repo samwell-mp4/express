@@ -9,8 +9,11 @@ export interface TemplateLifecycleJob {
     auto_delete_at?: string | null;
     watch_paused?: boolean;
     status: string;
+    reason?: string;
+    last_infobip_category?: string;
     last_infobip_status?: string;
     last_checked_at?: string;
+    completed_at?: string;
     created_at?: string;
 }
 
@@ -707,19 +710,22 @@ export const templateService = {
     },
 
     /**
-     * Lista jobs ativos de monitoramento / auto-exclusão em 1h
+     * Lista jobs ativos e histórico recente de auto-exclusões (Marketing / Pausados / 1h)
      */
-    async getLifecycleJobs(): Promise<TemplateLifecycleJob[]> {
+    async getLifecycleJobs(): Promise<{ jobs: TemplateLifecycleJob[]; recentCompleted: TemplateLifecycleJob[] }> {
         try {
             const token = getStoredAuthToken();
             const res = await fetch('/api/meta-templates/lifecycle-jobs', {
                 headers: token ? { 'Authorization': `Bearer ${token}` } : {}
             });
-            if (!res.ok) return [];
+            if (!res.ok) return { jobs: [], recentCompleted: [] };
             const data = await res.json().catch(() => ({}));
-            return Array.isArray(data.jobs) ? data.jobs : [];
+            return {
+                jobs: Array.isArray(data.jobs) ? data.jobs : [],
+                recentCompleted: Array.isArray(data.recentCompleted) ? data.recentCompleted : []
+            };
         } catch {
-            return [];
+            return { jobs: [], recentCompleted: [] };
         }
     },
 

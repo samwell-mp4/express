@@ -36,6 +36,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     const [confirmBulkModal, setConfirmBulkModal] = useState<InfobipAccountTemplate[] | null>(null);
 
     // View & Pagination Options
+    const [subTab, setSubTab] = useState<'all' | 'paused' | 'deleted'>('all');
     const [viewMode, setViewMode] = useState<'cards' | 'table'>('table');
     const [dateRange, setDateRange] = useState<DateRangePreset>('all');
     const [startDate, setStartDate] = useState<string>('');
@@ -51,8 +52,10 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     const [filterFormat, setFilterFormat] = useState<'ALL' | 'MEDIA' | 'TEXT'>('ALL');
     const [filterAutoDeleteOnly, setFilterAutoDeleteOnly] = useState<boolean>(false);
 
-    // Lifecycle jobs (Auto-exclusão 1h + Monitoramento de Pausados)
+    // Lifecycle jobs (Auto-exclusão 1h + Monitoramento de Pausados + Marketing)
     const [lifecycleJobs, setLifecycleJobs] = useState<TemplateLifecycleJob[]>([]);
+    const [recentAutoDeleted, setRecentAutoDeleted] = useState<TemplateLifecycleJob[]>([]);
+    const [showAutoDeletedLog, setShowAutoDeletedLog] = useState<boolean>(false);
     const [nowTick, setNowTick] = useState<number>(() => Date.now());
     const [isCleaningPaused, setIsCleaningPaused] = useState<boolean>(false);
 
@@ -105,8 +108,9 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     };
 
     const loadLifecycleJobs = async () => {
-        const jobs = await templateService.getLifecycleJobs();
+        const { jobs, recentCompleted } = await templateService.getLifecycleJobs();
         setLifecycleJobs(jobs);
+        setRecentAutoDeleted(recentCompleted);
     };
 
     // Load all recent/historical templates + lifecycle jobs on mount
@@ -673,6 +677,162 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             </div>
 
+            {/* Sub-Tabs de Controle: Todos / Pausados / Excluídos */}
+            <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                background: '#ffffff',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '8px',
+                padding: '8px 12px'
+            }}>
+                {[
+                    {
+                        id: 'all' as const,
+                        label: `📋 Todos os Templates (${templates.length})`,
+                        activeBg: '#ecfdf5',
+                        activeColor: '#059669',
+                        activeBorder: '#a7f3d0'
+                    },
+                    {
+                        id: 'paused' as const,
+                        label: `⏸️ Pausados (${templates.filter(t => isPausedStatus(t.status)).length})`,
+                        activeBg: '#fffbeb',
+                        activeColor: '#b45309',
+                        activeBorder: '#fcd34d'
+                    },
+                    {
+                        id: 'deleted' as const,
+                        label: `🗑️ Excluídos / Histórico (${recentAutoDeleted.length})`,
+                        activeBg: '#fef2f2',
+                        activeColor: '#dc2626',
+                        activeBorder: '#fca5a5'
+                    }
+                ].map(tab => {
+                    const isActive = subTab === tab.id;
+                    return (
+                        <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                                setSubTab(tab.id);
+                                if (tab.id === 'paused') setFilterStatus('PAUSED_GROUP');
+                                else if (tab.id === 'all' && filterStatus === 'PAUSED_GROUP') setFilterStatus('ALL');
+                            }}
+                            style={{
+                                padding: '7px 14px',
+                                borderRadius: '6px',
+                                fontSize: '12.5px',
+                                fontWeight: isActive ? 700 : 500,
+                                border: `1px solid ${isActive ? tab.activeBorder : 'var(--border-subtle)'}`,
+                                background: isActive ? tab.activeBg : '#f8fafc',
+                                color: isActive ? tab.activeColor : 'var(--text-muted)',
+                                cursor: 'pointer',
+                                transition: 'all 120ms ease'
+                            }}
+                        >
+                            {tab.label}
+                        </button>
+                    );
+                })}
+            </div>
+
+            {subTab === 'deleted' ? (
+                <div className="glass-panel" style={{ padding: '0', overflow: 'hidden' }}>
+                    <div style={{
+                        padding: '14px 18px',
+                        background: '#fef2f2',
+                        borderBottom: '1px solid #fecaca',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        flexWrap: 'wrap',
+                        gap: '10px'
+                    }}>
+                        <div>
+                            <h3 style={{ margin: 0, fontSize: '14.5px', fontWeight: 700, color: '#991b1b' }}>
+                                Histórico de Templates Excluídos (Pausados / Marketing / Auto-Exclusão 1h / Manual)
+                            </h3>
+                            <p style={{ margin: '2px 0 0 0', fontSize: '12px', color: '#b91c1c' }}>
+                                Controle dos templates removidos automaticamente pelo sistema ou manualmente nas últimas 48h.
+                            </p>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => loadLifecycleJobs()}
+                            className="btn-secondary"
+                            style={{ height: '30px', padding: '0 10px', fontSize: '12px', display: 'flex', alignItems: 'center', gap: '5px' }}
+                        >
+                            <RefreshCw size={12} /> Atualizar Histórico
+                        </button>
+                    </div>
+
+                    {recentAutoDeleted.length === 0 ? (
+                        <div style={{ padding: '48px', textAlign: 'center', color: 'var(--text-muted)', fontSize: '13px' }}>
+                            Nenhum template excluído registrado nas últimas 48 horas.
+                        </div>
+                    ) : (
+                        <div style={{ overflowX: 'auto' }}>
+                            <table style={{ width: '100%', borderCollapse: 'collapse', textAlign: 'left', fontSize: '0.82rem' }}>
+                                <thead>
+                                    <tr style={{ background: '#f8fafc', borderBottom: '1px solid var(--border-subtle)' }}>
+                                        <th style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text-muted)' }}>Nome do Template</th>
+                                        <th style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text-muted)' }}>Remetente</th>
+                                        <th style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text-muted)' }}>Motivo da Exclusão</th>
+                                        <th style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text-muted)' }}>Excluído Em</th>
+                                    </tr>
+                                </thead>
+                                <tbody>
+                                    {recentAutoDeleted.map((item, idx) => (
+                                        <tr key={item.id || idx} style={{ borderBottom: '1px solid #f1f5f9', background: idx % 2 === 0 ? '#ffffff' : '#fafafa' }}>
+                                            <td style={{ padding: '10px 14px', fontWeight: 700, color: 'var(--text-main)' }}>
+                                                {item.template_name}
+                                            </td>
+                                            <td style={{ padding: '10px 14px', color: 'var(--text-muted)' }}>
+                                                {item.sender || '—'}
+                                            </td>
+                                            <td style={{ padding: '10px 14px' }}>
+                                                {item.reason === 'AUTO_DELETED_MARKETING' ? (
+                                                    <span className="badge" style={{ background: '#fee2e2', color: '#991b1b', border: '1px solid #fca5a5' }}>
+                                                        🚨 Virou MARKETING (Auto-excluído)
+                                                    </span>
+                                                ) : item.reason?.startsWith('AUTO_PAUSED_') ? (
+                                                    <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fcd34d' }}>
+                                                        ⏸️ Pausado ({item.reason.replace('AUTO_PAUSED_', '')}) • Mídia Removida
+                                                    </span>
+                                                ) : item.reason === 'MANUAL_CLEAN_PAUSED_MEDIA_STRIPPED' ? (
+                                                    <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fcd34d' }}>
+                                                        🧹 Pausado • Mídia Removida + Excluído
+                                                    </span>
+                                                ) : item.reason === 'MANUAL_CLEAN_PAUSED' ? (
+                                                    <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fcd34d' }}>
+                                                        ⏸️ Pausado • Excluído
+                                                    </span>
+                                                ) : item.reason === 'AUTO_DELETE_1H' ? (
+                                                    <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
+                                                        ⏱️ Auto-exclusão (1 hora)
+                                                    </span>
+                                                ) : (
+                                                    <span className="badge" style={{ background: '#f1f5f9', color: '#475569', border: '1px solid #cbd5e1' }}>
+                                                        🗑️ Exclusão Manual
+                                                    </span>
+                                                )}
+                                            </td>
+                                            <td style={{ padding: '10px 14px', color: 'var(--text-dim)', fontSize: '0.78rem' }}>
+                                                {item.completed_at ? new Date(item.completed_at).toLocaleString('pt-BR') : '—'}
+                                            </td>
+                                        </tr>
+                                    ))}
+                                </tbody>
+                            </table>
+                        </div>
+                    )}
+                </div>
+            ) : (
+                <>
+
             {/* Date Range Selector Bar */}
             <div style={{
                 background: '#ffffff',
@@ -812,6 +972,8 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             </div>
 
+
+
             {/* Metrics HUD Cards */}
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(170px, 1fr))', gap: '12px' }}>
                 {/* Total */}
@@ -904,6 +1066,8 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                     </span>
                 </div>
             </div>
+
+
 
             {/* DEDICATED SENDER SEARCH BAR (Pesquisa por Número Remetente) */}
             <div className="glass-panel" style={{
@@ -1289,6 +1453,8 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             </div>
 
+
+
             {/* Bulk Actions Toolbar */}
             {selectedKeys.size > 0 && (
                 <div style={{
@@ -1393,6 +1559,68 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                             Excluir em Massa ({selectedKeys.size})
                         </button>
                     </div>
+                </div>
+            )}
+
+            {/* Banner: Histórico recente de auto-exclusões (Marketing / Pausados / 1h) */}
+            {recentAutoDeleted.length > 0 && (
+                <div style={{
+                    background: '#fff7ed',
+                    border: '1px solid #fed7aa',
+                    borderRadius: '8px',
+                    padding: '10px 16px'
+                }}>
+                    <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 700, color: '#9a3412' }}>
+                            <AlertTriangle size={15} color="#ea580c" />
+                            <span>
+                                {recentAutoDeleted.length} template(s) auto-excluído(s) recentemente (virou MARKETING, PAUSED ou 1h)
+                            </span>
+                        </div>
+                        <button
+                            type="button"
+                            onClick={() => setShowAutoDeletedLog(prev => !prev)}
+                            style={{
+                                background: '#ffedd5',
+                                border: '1px solid #fdba74',
+                                borderRadius: '6px',
+                                padding: '3px 10px',
+                                fontSize: '11.5px',
+                                fontWeight: 600,
+                                color: '#9a3412',
+                                cursor: 'pointer'
+                            }}
+                        >
+                            {showAutoDeletedLog ? 'Ocultar lista' : 'Ver quais foram excluídos'}
+                        </button>
+                    </div>
+                    {showAutoDeletedLog && (
+                        <div style={{
+                            marginTop: '10px',
+                            maxHeight: '150px',
+                            overflowY: 'auto',
+                            display: 'flex',
+                            flexDirection: 'column',
+                            gap: '4px',
+                            borderTop: '1px solid #fed7aa',
+                            paddingTop: '8px',
+                            fontSize: '12px'
+                        }}>
+                            {recentAutoDeleted.map(item => (
+                                <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', color: '#7c2d12' }}>
+                                    <span>
+                                        <strong>{item.template_name}</strong>
+                                        {item.reason === 'AUTO_DELETED_MARKETING' && ' — 🚨 Virou MARKETING (excluído automaticamente)'}
+                                        {item.reason?.startsWith('AUTO_PAUSED_') && ` — ⏸️ Pausado (${item.reason.replace('AUTO_PAUSED_', '')})`}
+                                        {item.reason === 'AUTO_DELETE_1H' && ' — ⏱️ Auto-exclusão (1h)'}
+                                    </span>
+                                    <span style={{ fontSize: '11px', color: '#9a3412', whiteSpace: 'nowrap' }}>
+                                        {item.completed_at ? new Date(item.completed_at).toLocaleString('pt-BR') : ''}
+                                    </span>
+                                </div>
+                            ))}
+                        </div>
+                    )}
                 </div>
             )}
 
@@ -1549,23 +1777,44 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                             </span>
                                         )}
                                         {(() => {
-                                            const cd = formatCountdown(lifecycleByTemplateName.get(t.name)?.auto_delete_at);
-                                            if (!cd) return null;
+                                            const job = lifecycleByTemplateName.get(t.name);
+                                            const isMarketingFlag = String(t.category || '').toUpperCase() === 'MARKETING' || job?.reason === 'CONVERTED_TO_MARKETING';
+                                            const cd = formatCountdown(job?.auto_delete_at);
                                             return (
-                                                <span style={{
-                                                    display: 'inline-flex',
-                                                    alignItems: 'center',
-                                                    gap: '3px',
-                                                    fontSize: '10px',
-                                                    fontWeight: 700,
-                                                    color: '#dc2626',
-                                                    background: '#fef2f2',
-                                                    border: '1px solid #fecaca',
-                                                    padding: '1px 5px',
-                                                    borderRadius: '4px'
-                                                }}>
-                                                    <Clock size={9} /> {cd}
-                                                </span>
+                                                <>
+                                                    {isMarketingFlag && (
+                                                        <span style={{
+                                                            display: 'inline-flex',
+                                                            alignItems: 'center',
+                                                            gap: '3px',
+                                                            fontSize: '10px',
+                                                            fontWeight: 700,
+                                                            color: '#991b1b',
+                                                            background: '#fee2e2',
+                                                            border: '1px solid #fca5a5',
+                                                            padding: '1px 5px',
+                                                            borderRadius: '4px'
+                                                        }}>
+                                                            🚨 Virou MARKETING • Será excluído
+                                                        </span>
+                                                    )}
+                                                    {cd && (
+                                                        <span style={{
+                                                            display: 'inline-flex',
+                                                            alignItems: 'center',
+                                                            gap: '3px',
+                                                            fontSize: '10px',
+                                                            fontWeight: 700,
+                                                            color: '#dc2626',
+                                                            background: '#fef2f2',
+                                                            border: '1px solid #fecaca',
+                                                            padding: '1px 5px',
+                                                            borderRadius: '4px'
+                                                        }}>
+                                                            <Clock size={9} /> {cd}
+                                                        </span>
+                                                    )}
+                                                </>
                                             );
                                         })()}
                                     </div>
@@ -1771,6 +2020,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                     const lifeJob = lifecycleByTemplateName.get(t.name);
                                     const countdown = formatCountdown(lifeJob?.auto_delete_at);
                                     const isRowPaused = isPausedStatus(t.status);
+                                    const isRowMarketing = String(t.category || '').toUpperCase() === 'MARKETING' || lifeJob?.reason === 'CONVERTED_TO_MARKETING';
                                     return (
                                         <tr
                                             key={tKey || idx}
@@ -1820,9 +2070,27 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                         {t.status === 'REJECTED' ? 'Rejeitado' : t.status}
                                                     </span>
                                                 )}
+                                                {isRowMarketing && (
+                                                    <div style={{
+                                                        marginTop: '4px',
+                                                        display: 'inline-flex',
+                                                        alignItems: 'center',
+                                                        gap: '4px',
+                                                        fontSize: '10.5px',
+                                                        fontWeight: 700,
+                                                        color: '#991b1b',
+                                                        background: '#fee2e2',
+                                                        border: '1px solid #fca5a5',
+                                                        padding: '1px 6px',
+                                                        borderRadius: '4px'
+                                                    }}>
+                                                        🚨 Virou MARKETING • Será excluído
+                                                    </div>
+                                                )}
                                                 {countdown && (
                                                     <div style={{
                                                         marginTop: '4px',
+                                                        marginLeft: isRowMarketing ? '4px' : 0,
                                                         display: 'inline-flex',
                                                         alignItems: 'center',
                                                         gap: '4px',
@@ -1840,7 +2108,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                             type="button"
                                                             onClick={() => handleCancelAutoDelete(t)}
                                                             style={{ background: 'none', border: 'none', color: '#991b1b', cursor: 'pointer', padding: '0 2px', fontWeight: 800 }}
-                                                            title="Cancelar auto-exclusão de 1h"
+                                                            title="Cancelar auto-exclusão"
                                                         >
                                                             ✕
                                                         </button>
@@ -2043,6 +2311,9 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                         <option value={96}>96 por página</option>
                     </select>
                 </div>
+            )}
+
+                </>
             )}
 
             {/* Modal: Confirm Bulk Delete */}
