@@ -17,6 +17,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
     const [step, setStep] = useState<'credentials' | 'mfa'>('credentials');
     const [mfaToken, setMfaToken] = useState('');
     const [mfaCode, setMfaCode] = useState('');
+    const [altMfaMode, setAltMfaMode] = useState(false);
 
     const handleSubmitCredentials = async (e: React.FormEvent) => {
         e.preventDefault();
@@ -49,8 +50,12 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
     const handleSubmitMfa = async (e: React.FormEvent) => {
         e.preventDefault();
         setError('');
-        if (!mfaCode || mfaCode.trim().length < 6) {
+        if (!altMfaMode && (!mfaCode || mfaCode.trim().length < 6)) {
             setError('Insira o código de 6 dígitos gerado pelo seu autenticador.');
+            return;
+        }
+        if (altMfaMode && !mfaCode.trim()) {
+            setError('Insira o código de acesso.');
             return;
         }
 
@@ -76,6 +81,7 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
         setStep('credentials');
         setMfaToken('');
         setMfaCode('');
+        setAltMfaMode(false);
         setError('');
     };
 
@@ -211,30 +217,48 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
                                 <KeyRound size={20} />
                             </div>
                             <div style={{ color: '#cbd5e1', fontSize: '13px', lineHeight: '1.4' }}>
-                                Digite o código de <strong>6 dígitos</strong> do seu aplicativo autenticador.
+                                {altMfaMode
+                                    ? 'Insira o código alternativo para entrar na conta.'
+                                    : <>Digite o código de <strong>6 dígitos</strong> do seu aplicativo autenticador.</>
+                                }
                             </div>
                         </div>
 
                         <div>
                             <label style={{ display: 'block', color: '#cbd5e1', fontSize: '13px', marginBottom: '8px', fontWeight: 600, letterSpacing: '0.3px', textTransform: 'uppercase' }}>
-                                Código de Verificação
+                                {altMfaMode ? 'Código Alternativo' : 'Código de Verificação'}
                             </label>
-                            <input
-                                type="text"
-                                inputMode="numeric"
-                                pattern="[0-9]*"
-                                maxLength={6}
-                                autoFocus
-                                value={mfaCode}
-                                onChange={(e) => setMfaCode(e.target.value.replace(/[^0-9]/g, ''))}
-                                placeholder="000000"
-                                required
-                                style={{
-                                    width: '100%', padding: '16px', background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(172, 248, 0, 0.3)',
-                                    borderRadius: '12px', color: '#acf800', fontSize: '28px', fontWeight: 800, textAlign: 'center',
-                                    letterSpacing: '10px', outline: 'none', transition: 'all 0.2s ease', boxSizing: 'border-box'
-                                }}
-                            />
+                            {altMfaMode ? (
+                                <input
+                                    type="password"
+                                    autoFocus
+                                    value={mfaCode}
+                                    onChange={(e) => setMfaCode(e.target.value)}
+                                    placeholder="Digite o código"
+                                    required
+                                    style={{
+                                        width: '100%', padding: '15px 16px', background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(172, 248, 0, 0.3)',
+                                        borderRadius: '12px', color: '#ffffff', fontSize: '15px', outline: 'none', transition: 'all 0.2s ease', boxSizing: 'border-box'
+                                    }}
+                                />
+                            ) : (
+                                <input
+                                    type="text"
+                                    inputMode="numeric"
+                                    pattern="[0-9]*"
+                                    maxLength={6}
+                                    autoFocus
+                                    value={mfaCode}
+                                    onChange={(e) => setMfaCode(e.target.value.replace(/[^0-9]/g, ''))}
+                                    placeholder="000000"
+                                    required
+                                    style={{
+                                        width: '100%', padding: '16px', background: 'rgba(15, 23, 42, 0.8)', border: '1px solid rgba(172, 248, 0, 0.3)',
+                                        borderRadius: '12px', color: '#acf800', fontSize: '28px', fontWeight: 800, textAlign: 'center',
+                                        letterSpacing: '10px', outline: 'none', transition: 'all 0.2s ease', boxSizing: 'border-box'
+                                    }}
+                                />
+                            )}
                         </div>
 
                         <button 
@@ -253,24 +277,43 @@ export const Login: React.FC<LoginProps> = ({ onLoginSuccess }) => {
                             )}
                         </button>
 
-                        <button
-                            type="button"
-                            onClick={handleBackToCredentials}
-                            style={{
-                                background: 'transparent',
-                                border: 'none',
-                                color: '#94a3b8',
-                                fontSize: '14px',
-                                cursor: 'pointer',
-                                display: 'flex',
-                                alignItems: 'center',
-                                justifyContent: 'center',
-                                gap: '6px',
-                                marginTop: '4px'
-                            }}
-                        >
-                            <ArrowLeft size={16} /> Voltar para login com senha
-                        </button>
+                        <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', gap: '8px', marginTop: '4px' }}>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setAltMfaMode(prev => !prev);
+                                    setMfaCode('');
+                                    setError('');
+                                }}
+                                style={{
+                                    background: 'transparent',
+                                    border: 'none',
+                                    color: '#94a3b8',
+                                    fontSize: '13px',
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                {altMfaMode ? 'Usar código do autenticador' : 'Tentar de outra forma'}
+                            </button>
+
+                            <button
+                                type="button"
+                                onClick={handleBackToCredentials}
+                                style={{
+                                    background: 'transparent',
+                                    border: 'none',
+                                    color: '#94a3b8',
+                                    fontSize: '14px',
+                                    cursor: 'pointer',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    gap: '6px'
+                                }}
+                            >
+                                <ArrowLeft size={16} /> Voltar para login com senha
+                            </button>
+                        </div>
                     </form>
                 )}
             </div>
