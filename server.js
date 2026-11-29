@@ -1263,7 +1263,7 @@ function clearMetaTemplatesCache() {
 }
 
 async function getAllKnownInfobipSenders() {
-  const cacheKey = 'infobip_all_known_senders_v1';
+  const cacheKey = 'infobip_all_known_senders_v2';
   const cached = memoryCache.get(cacheKey);
   if (cached && (Date.now() - cached.time < 120000)) {
     return cached.data;
@@ -1274,25 +1274,38 @@ async function getAllKnownInfobipSenders() {
     const envSender = String(process.env.INFOBIP_SENDER).replace(/\D/g, '');
     if (envSender.length >= 8) senders.add(envSender);
   }
+
+  // 1. Infobip Numbers API (/numbers/1/numbers?limit=1000)
   try {
-    const res = await getJson(INFOBIP_BASE_URL, '/whatsapp/1/senders', INFOBIP_API_KEY);
-    const list = Array.isArray(res) ? res : (Array.isArray(res?.senders) ? res.senders : (Array.isArray(res?.results) ? res.results : []));
-    for (const item of list) {
-      const num = String(item?.sender || item?.senderNumber || item?.number || item?.phoneNumber || item || '').replace(/\D/g, '');
+    const numRes = await getJson(INFOBIP_BASE_URL, '/numbers/1/numbers?limit=1000', INFOBIP_API_KEY);
+    const numList = Array.isArray(numRes?.numbers) ? numRes.numbers : (Array.isArray(numRes) ? numRes : []);
+    for (const item of numList) {
+      const num = String(item?.number || item?.phoneNumber || '').replace(/\D/g, '');
       if (num.length >= 8) senders.add(num);
     }
   } catch {}
 
+  // 2. Banco de Dados: client_submissions, dispatch_records e template_lifecycle_jobs
   if (isPostgresConnected) {
     try {
-      const { rows } = await pgPool.query(
-        `SELECT DISTINCT sender_phone, sender_number FROM client_submissions WHERE sender_phone IS NOT NULL OR sender_number IS NOT NULL LIMIT 100`
-      );
-      for (const r of rows) {
+      const [subRes, dispRes, lifeRes] = await Promise.all([
+        pgPool.query(`SELECT DISTINCT sender_phone, sender_number FROM client_submissions WHERE sender_phone IS NOT NULL OR sender_number IS NOT NULL LIMIT 200`),
+        pgPool.query(`SELECT DISTINCT sender_number FROM dispatch_records WHERE sender_number IS NOT NULL LIMIT 200`).catch(() => ({ rows: [] })),
+        pgPool.query(`SELECT DISTINCT sender FROM template_lifecycle_jobs WHERE sender IS NOT NULL AND sender <> '' LIMIT 200`).catch(() => ({ rows: [] }))
+      ]);
+      for (const r of subRes.rows) {
         for (const raw of [r.sender_phone, r.sender_number]) {
           const num = String(raw || '').replace(/\D/g, '');
           if (num.length >= 8) senders.add(num);
         }
+      }
+      for (const r of dispRes.rows) {
+        const num = String(r.sender_number || '').replace(/\D/g, '');
+        if (num.length >= 8) senders.add(num);
+      }
+      for (const r of lifeRes.rows) {
+        const num = String(r.sender || '').replace(/\D/g, '');
+        if (num.length >= 8) senders.add(num);
       }
     } catch {}
   }
@@ -1403,7 +1416,14 @@ async function deleteInfobipTemplate(item) {
     }
   }
 
-  return { ok: false, name: templateName || templateId, id: templateId, error: lastError || 'Falha ao excluir template na Infobip.' };
+  return {
+    ok: false,
+    name: templateName || templateId,
+    id: templateId,
+    error: lastError && !String(lastError).includes('Requested URL not found')
+      ? lastError
+      : `Remetente dono do template "${templateName}" não localizado automaticamente. Informe o número do remetente desta WABA para excluir.`
+  };
 }
 
 async function stripMediaAndDeleteInfobipTemplate(item) {

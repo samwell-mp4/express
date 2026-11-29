@@ -405,7 +405,17 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         const key = getTemplateKey(t);
         setDeletingKey(key);
         try {
-            const res = await templateService.deleteTemplate(t);
+            let res = await templateService.deleteTemplate(t);
+            if (!res.success && (res.error || '').toLowerCase().includes('remetente')) {
+                const manualSender = window.prompt(
+                    `O remetente da conta "${t.businessName || 'WABA'}" não foi detectado automaticamente.\n\nDigite o número WhatsApp do remetente (com DDI, ex: 5511999999999) para excluir "${t.name}":`
+                );
+                const cleanManual = (manualSender || '').replace(/\D/g, '');
+                if (cleanManual.length >= 8) {
+                    res = await templateService.deleteTemplate({ ...t, _sender: cleanManual });
+                }
+            }
+
             if (res.success) {
                 setTemplates(prev => prev.filter(item => getTemplateKey(item) !== key));
                 setSelectedKeys(prev => {
@@ -416,6 +426,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 if (selectedTemplateForModal && getTemplateKey(selectedTemplateForModal) === key) {
                     setSelectedTemplateForModal(null);
                 }
+                loadLifecycleJobs();
                 showToast(`✓ Template "${t.name}" excluído com sucesso!`);
             } else {
                 showToast(`❌ Erro ao excluir "${t.name}": ${res.error || 'Falha na API'}`);
@@ -972,6 +983,67 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             </div>
 
+            {/* Sub-Tabs de Controle: Todos / Pausados / Excluídos */}
+            <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                background: '#ffffff',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '8px',
+                padding: '8px 12px'
+            }}>
+                {[
+                    {
+                        id: 'all' as const,
+                        label: `📋 Todos os Templates (${templates.length})`,
+                        activeBg: '#ecfdf5',
+                        activeColor: '#059669',
+                        activeBorder: '#a7f3d0'
+                    },
+                    {
+                        id: 'paused' as const,
+                        label: `⏸️ Pausados (${templates.filter(t => isPausedStatus(t.status)).length})`,
+                        activeBg: '#fffbeb',
+                        activeColor: '#b45309',
+                        activeBorder: '#fcd34d'
+                    },
+                    {
+                        id: 'deleted' as const,
+                        label: `🗑️ Excluídos / Histórico (${recentAutoDeleted.length})`,
+                        activeBg: '#fef2f2',
+                        activeColor: '#dc2626',
+                        activeBorder: '#fca5a5'
+                    }
+                ].map(tab => {
+                    const isActive = subTab === tab.id;
+                    return (
+                        <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                                setSubTab(tab.id);
+                                if (tab.id === 'paused') setFilterStatus('PAUSED_GROUP');
+                                else if (tab.id === 'all' && filterStatus === 'PAUSED_GROUP') setFilterStatus('ALL');
+                            }}
+                            style={{
+                                padding: '7px 14px',
+                                borderRadius: '6px',
+                                fontSize: '12.5px',
+                                fontWeight: isActive ? 700 : 500,
+                                border: `1px solid ${isActive ? tab.activeBorder : 'var(--border-subtle)'}`,
+                                background: isActive ? tab.activeBg : '#f8fafc',
+                                color: isActive ? tab.activeColor : 'var(--text-muted)',
+                                cursor: 'pointer',
+                                transition: 'all 120ms ease'
+                            }}
+                        >
+                            {tab.label}
+                        </button>
+                    );
+                })}
+            </div>
 
 
             {/* Metrics HUD Cards */}
@@ -1067,6 +1139,67 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             </div>
 
+            {/* Sub-Tabs de Controle: Todos / Pausados / Excluídos */}
+            <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                background: '#ffffff',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '8px',
+                padding: '8px 12px'
+            }}>
+                {[
+                    {
+                        id: 'all' as const,
+                        label: `📋 Todos os Templates (${templates.length})`,
+                        activeBg: '#ecfdf5',
+                        activeColor: '#059669',
+                        activeBorder: '#a7f3d0'
+                    },
+                    {
+                        id: 'paused' as const,
+                        label: `⏸️ Pausados (${templates.filter(t => isPausedStatus(t.status)).length})`,
+                        activeBg: '#fffbeb',
+                        activeColor: '#b45309',
+                        activeBorder: '#fcd34d'
+                    },
+                    {
+                        id: 'deleted' as const,
+                        label: `🗑️ Excluídos / Histórico (${recentAutoDeleted.length})`,
+                        activeBg: '#fef2f2',
+                        activeColor: '#dc2626',
+                        activeBorder: '#fca5a5'
+                    }
+                ].map(tab => {
+                    const isActive = subTab === tab.id;
+                    return (
+                        <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                                setSubTab(tab.id);
+                                if (tab.id === 'paused') setFilterStatus('PAUSED_GROUP');
+                                else if (tab.id === 'all' && filterStatus === 'PAUSED_GROUP') setFilterStatus('ALL');
+                            }}
+                            style={{
+                                padding: '7px 14px',
+                                borderRadius: '6px',
+                                fontSize: '12.5px',
+                                fontWeight: isActive ? 700 : 500,
+                                border: `1px solid ${isActive ? tab.activeBorder : 'var(--border-subtle)'}`,
+                                background: isActive ? tab.activeBg : '#f8fafc',
+                                color: isActive ? tab.activeColor : 'var(--text-muted)',
+                                cursor: 'pointer',
+                                transition: 'all 120ms ease'
+                            }}
+                        >
+                            {tab.label}
+                        </button>
+                    );
+                })}
+            </div>
 
 
             {/* DEDICATED SENDER SEARCH BAR (Pesquisa por Número Remetente) */}
@@ -1453,6 +1586,67 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             </div>
 
+            {/* Sub-Tabs de Controle: Todos / Pausados / Excluídos */}
+            <div style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: '8px',
+                flexWrap: 'wrap',
+                background: '#ffffff',
+                border: '1px solid var(--border-subtle)',
+                borderRadius: '8px',
+                padding: '8px 12px'
+            }}>
+                {[
+                    {
+                        id: 'all' as const,
+                        label: `📋 Todos os Templates (${templates.length})`,
+                        activeBg: '#ecfdf5',
+                        activeColor: '#059669',
+                        activeBorder: '#a7f3d0'
+                    },
+                    {
+                        id: 'paused' as const,
+                        label: `⏸️ Pausados (${templates.filter(t => isPausedStatus(t.status)).length})`,
+                        activeBg: '#fffbeb',
+                        activeColor: '#b45309',
+                        activeBorder: '#fcd34d'
+                    },
+                    {
+                        id: 'deleted' as const,
+                        label: `🗑️ Excluídos / Histórico (${recentAutoDeleted.length})`,
+                        activeBg: '#fef2f2',
+                        activeColor: '#dc2626',
+                        activeBorder: '#fca5a5'
+                    }
+                ].map(tab => {
+                    const isActive = subTab === tab.id;
+                    return (
+                        <button
+                            key={tab.id}
+                            type="button"
+                            onClick={() => {
+                                setSubTab(tab.id);
+                                if (tab.id === 'paused') setFilterStatus('PAUSED_GROUP');
+                                else if (tab.id === 'all' && filterStatus === 'PAUSED_GROUP') setFilterStatus('ALL');
+                            }}
+                            style={{
+                                padding: '7px 14px',
+                                borderRadius: '6px',
+                                fontSize: '12.5px',
+                                fontWeight: isActive ? 700 : 500,
+                                border: `1px solid ${isActive ? tab.activeBorder : 'var(--border-subtle)'}`,
+                                background: isActive ? tab.activeBg : '#f8fafc',
+                                color: isActive ? tab.activeColor : 'var(--text-muted)',
+                                cursor: 'pointer',
+                                transition: 'all 120ms ease'
+                            }}
+                        >
+                            {tab.label}
+                        </button>
+                    );
+                })}
+            </div>
 
 
             {/* Bulk Actions Toolbar */}
@@ -2313,9 +2507,6 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             )}
 
-                </>
-            )}
-
             {/* Modal: Confirm Bulk Delete */}
             {confirmBulkModal && (
                 <div style={{
@@ -2534,6 +2725,8 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                         </div>
                     </div>
                 </div>
+            )}
+                </>
             )}
         </div>
     );
