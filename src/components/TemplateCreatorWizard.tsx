@@ -27,7 +27,8 @@ import {
     ExternalLink,
     Scissors,
     FileSpreadsheet,
-    UploadCloud
+    UploadCloud,
+    Clock
 } from 'lucide-react';
 import { InfobipAccountTemplate, RotatorTarget, ClientSubmission, SubmissionAd } from '../types';
 import { wabaStorage } from '../services/wabaStorage';
@@ -154,6 +155,7 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
     const [globalMediaUrl, setGlobalMediaUrl] = useState<string>('https://i.imgur.com/PSkg9mi.jpeg');
     const [globalHeaderType, setGlobalHeaderType] = useState<'NONE' | 'IMAGE' | 'VIDEO'>('IMAGE');
     const [enableBulkCustomText, setEnableBulkCustomText] = useState(false);
+    const [autoDeleteAfter1h, setAutoDeleteAfter1h] = useState(false);
 
     // Link Shortener & Rotator PRO inline state
     const [shortenerOriginal, setShortenerOriginal] = useState('');
@@ -552,6 +554,15 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
         const currentCache = templateService.getCached();
         const updatedList = [newTemplateObj, ...currentCache.templates.filter(t => t.name !== newTemplateObj.name)];
         templateService.saveCached(updatedList);
+
+        // Registra monitoramento automático (Pausados 5-10min + Auto-exclusão 1h se ativado)
+        templateService.scheduleLifecycleJobs([{
+            name: payload.name,
+            id: res.data?.id ? String(res.data.id) : '',
+            sender: cleanSender,
+            autoDeleteAfter1h,
+            watchPaused: true
+        }]).catch(() => {});
 
         // Criar novo card no Upload de Clientes (como na Plug & Sales)
         const ddd = cleanSender.length >= 4 && cleanSender.startsWith('55')
@@ -1036,6 +1047,17 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
             if (createdTemplatesToCache.length > 0) {
                 const currentCache = templateService.getCached();
                 templateService.saveCached([...createdTemplatesToCache, ...currentCache.templates]);
+
+                // Registra monitoramento automático (Pausados + Auto-exclusão 1h se ativado)
+                templateService.scheduleLifecycleJobs(
+                    createdTemplatesToCache.map(t => ({
+                        name: t.name,
+                        id: t.id ? String(t.id) : '',
+                        sender: t._sender || '',
+                        autoDeleteAfter1h,
+                        watchPaused: true
+                    }))
+                ).catch(() => {});
             }
 
             // Criar novos cards no Upload de Clientes para cada template gerado em massa com variáveis fiéis
@@ -1668,6 +1690,40 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
                                                 </div>
                                             </div>
                                         )}
+
+                                        {/* Switch: Apagar depois de 1 hora */}
+                                        <label
+                                            style={{
+                                                display: 'flex',
+                                                alignItems: 'center',
+                                                justifyContent: 'space-between',
+                                                gap: '12px',
+                                                padding: '10px 14px',
+                                                borderRadius: '8px',
+                                                border: `1px solid ${autoDeleteAfter1h ? '#fca5a5' : 'var(--border-subtle)'}`,
+                                                background: autoDeleteAfter1h ? '#fef2f2' : '#f8fafc',
+                                                cursor: 'pointer',
+                                                marginTop: '6px'
+                                            }}
+                                        >
+                                            <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                                <Clock size={16} color={autoDeleteAfter1h ? '#dc2626' : '#64748b'} />
+                                                <div>
+                                                    <div style={{ fontSize: '13px', fontWeight: 600, color: autoDeleteAfter1h ? '#991b1b' : 'var(--text-main)' }}>
+                                                        Apagar depois de 1 hora
+                                                    </div>
+                                                    <div style={{ fontSize: '11.5px', color: autoDeleteAfter1h ? '#b91c1c' : 'var(--text-muted)' }}>
+                                                        O template será excluído automaticamente da Infobip após 1 hora da criação.
+                                                    </div>
+                                                </div>
+                                            </div>
+                                            <input
+                                                type="checkbox"
+                                                checked={autoDeleteAfter1h}
+                                                onChange={(e) => setAutoDeleteAfter1h(e.target.checked)}
+                                                style={{ width: '18px', height: '18px', accentColor: '#dc2626', cursor: 'pointer' }}
+                                            />
+                                        </label>
 
                                         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginTop: '8px', paddingTop: '12px', borderTop: '1px solid var(--border-subtle)' }}>
                                             <button className="btn-secondary" onClick={() => setCurrentStep(3)}>
@@ -2580,6 +2636,39 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
                                     )}
                                 </div>
                             ))}
+
+                            {/* Switch Global: Apagar depois de 1 hora */}
+                            <label
+                                style={{
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'space-between',
+                                    gap: '12px',
+                                    padding: '10px 14px',
+                                    borderRadius: '8px',
+                                    border: `1px solid ${autoDeleteAfter1h ? '#fca5a5' : 'var(--border-subtle)'}`,
+                                    background: autoDeleteAfter1h ? '#fef2f2' : '#ffffff',
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    <Clock size={16} color={autoDeleteAfter1h ? '#dc2626' : '#64748b'} />
+                                    <div>
+                                        <div style={{ fontSize: '13px', fontWeight: 600, color: autoDeleteAfter1h ? '#991b1b' : 'var(--text-main)' }}>
+                                            Apagar todos os templates deste lote depois de 1 hora
+                                        </div>
+                                        <div style={{ fontSize: '11.5px', color: autoDeleteAfter1h ? '#b91c1c' : 'var(--text-muted)' }}>
+                                            Ativa exclusão automática em 1h no servidor (com contagem regressiva visível na aba Templates).
+                                        </div>
+                                    </div>
+                                </div>
+                                <input
+                                    type="checkbox"
+                                    checked={autoDeleteAfter1h}
+                                    onChange={(e) => setAutoDeleteAfter1h(e.target.checked)}
+                                    style={{ width: '18px', height: '18px', accentColor: '#dc2626', cursor: 'pointer' }}
+                                />
+                            </label>
 
                             {/* Global Bulk Action Button */}
                             <button

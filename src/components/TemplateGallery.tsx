@@ -8,7 +8,7 @@ import {
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import { InfobipAccountTemplate } from '../types';
-import { templateService } from '../services/templateService';
+import { templateService, TemplateLifecycleJob } from '../services/templateService';
 
 interface TemplateGalleryProps {
     onSelectTemplateForDispatch?: (templateName: string) => void;
@@ -49,6 +49,12 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     const [filterSenderDropdown, setFilterSenderDropdown] = useState<string>('ALL');
     const [filterCategory, setFilterCategory] = useState<string>('ALL');
     const [filterFormat, setFilterFormat] = useState<'ALL' | 'MEDIA' | 'TEXT'>('ALL');
+    const [filterAutoDeleteOnly, setFilterAutoDeleteOnly] = useState<boolean>(false);
+
+    // Lifecycle jobs (Auto-exclusão 1h + Monitoramento de Pausados)
+    const [lifecycleJobs, setLifecycleJobs] = useState<TemplateLifecycleJob[]>([]);
+    const [nowTick, setNowTick] = useState<number>(() => Date.now());
+    const [isCleaningPaused, setIsCleaningPaused] = useState<boolean>(false);
 
     // Dedicated Sender Phone Search
     const [senderSearchInput, setSenderSearchInput] = useState<string>('');
@@ -98,7 +104,12 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         setActiveSenderFilter(null);
     };
 
-    // Load all recent/historical templates on mount
+    const loadLifecycleJobs = async () => {
+        const jobs = await templateService.getLifecycleJobs();
+        setLifecycleJobs(jobs);
+    };
+
+    // Load all recent/historical templates + lifecycle jobs on mount
     useEffect(() => {
         const cached = templateService.getCached();
         setTemplates(cached.templates);
@@ -106,12 +117,52 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         setIsLoading(false);
 
         syncTemplates(false);
+        loadLifecycleJobs();
     }, []);
+
+    // Timer de contagem regressiva (1s) somente quando há jobs com auto_delete_at
+    const hasAutoDeleteJobs = useMemo(
+        () => lifecycleJobs.some(j => !!j.auto_delete_at),
+        [lifecycleJobs]
+    );
+    useEffect(() => {
+        if (!hasAutoDeleteJobs) return;
+        const interval = setInterval(() => setNowTick(Date.now()), 1000);
+        return () => clearInterval(interval);
+    }, [hasAutoDeleteJobs]);
+
+    const lifecycleByTemplateName = useMemo(() => {
+        const map = new Map<string, TemplateLifecycleJob>();
+        for (const j of lifecycleJobs) {
+            map.set(j.template_name, j);
+        }
+        return map;
+    }, [lifecycleJobs]);
+
+    const formatCountdown = (isoDate?: string | null) => {
+        if (!isoDate) return null;
+        const diffMs = new Date(isoDate).getTime() - nowTick;
+        if (diffMs <= 0) return 'Excluindo em breve...';
+        const totalSec = Math.floor(diffMs / 1000);
+        const mins = Math.floor(totalSec / 60);
+        const secs = totalSec % 60;
+        if (mins >= 60) {
+            const hrs = Math.floor(mins / 60);
+            const remMins = mins % 60;
+            return `${hrs}h ${String(remMins).padStart(2, '0')}m`;
+        }
+        return `${String(mins).padStart(2, '0')}m ${String(secs).padStart(2, '0')}s`;
+    };
+
+    const isPausedStatus = (status?: string) => String(status || '').toUpperCase().includes('PAUSED');
 
     const syncTemplates = async (showNotification = true) => {
         if (showNotification) setIsLoading(true);
         try {
-            const res = await templateService.fetchRecentTemplates('2025-01-01T00:00:00Z', true);
+            const [res] = await Promise.all([
+                templateService.fetchRecentTemplates('2025-01-01T00:00:00Z', true),
+                loadLifecycleJobs()
+            ]);
             setTemplates(res.templates);
             setLastSyncTime(res.timestamp);
             if (showNotification) {
@@ -185,11 +236,19 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             }
 
             // Status filter
-            if (filterStatus === 'REJECTED_GROUP') {
-                const st = (t.status || '').toUpperCase();
-                if (st !== 'REJECTED' && st !== 'DISABLED' && st !== 'PAUSED') return false;
+            const stUpper = (t.status || '').toUpperCase();
+            if (filterStatus === 'PAUSED_GROUP') {
+                if (!stUpper.includes('PAUSED')) return false;
+            } else if (filterStatus === 'REJECTED_GROUP') {
+                if (stUpper !== 'REJECTED' && stUpper !== 'DISABLED' && !stUpper.includes('PAUSED')) return false;
             } else if (filterStatus !== 'ALL' && t.status !== filterStatus) {
                 return false;
+            }
+
+            // Auto-delete 1h filter
+            if (filterAutoDeleteOnly) {
+                const job = lifecycleByTemplateName.get(t.name);
+                if (!job?.auto_delete_at) return false;
             }
 
             // Category filter
@@ -225,12 +284,12 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             const timeB = new Date(b.lastUpdatedAt || b.createdAt || 0).getTime();
             return timeB - timeA;
         });
-    }, [templates, dateRange, startDate, endDate, filterStatus, filterSenderDropdown, filterCategory, filterFormat, searchQuery, activeSenderFilter]);
+    }, [templates, dateRange, startDate, endDate, filterStatus, filterSenderDropdown, filterCategory, filterFormat, filterAutoDeleteOnly, lifecycleByTemplateName, searchQuery, activeSenderFilter]);
 
     // Reset page when filters change
     useEffect(() => {
         setCurrentPage(1);
-    }, [dateRange, startDate, endDate, filterStatus, filterSenderDropdown, filterCategory, filterFormat, searchQuery, activeSenderFilter, pageSize]);
+    }, [dateRange, startDate, endDate, filterStatus, filterSenderDropdown, filterCategory, filterFormat, filterAutoDeleteOnly, searchQuery, activeSenderFilter, pageSize]);
 
     const totalPages = Math.max(1, Math.ceil(filteredTemplates.length / pageSize));
     const safeCurrentPage = Math.min(Math.max(1, currentPage), totalPages);
@@ -269,14 +328,65 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
 
     const selectAllRejectedInView = () => {
         const rejectedKeys = filteredTemplates
-            .filter(t => ['REJECTED', 'DISABLED', 'PAUSED'].includes((t.status || '').toUpperCase()))
+            .filter(t => ['REJECTED', 'DISABLED'].includes((t.status || '').toUpperCase()) || isPausedStatus(t.status))
             .map(getTemplateKey);
         if (rejectedKeys.length === 0) {
             showToast('Nenhum template rejeitado/desativado nos filtros atuais.');
             return;
         }
         setSelectedKeys(new Set(rejectedKeys));
-        showToast(`${rejectedKeys.length} template(s) rejeitado(s)/desativado(s) selecionado(s).`);
+        showToast(`${rejectedKeys.length} template(s) rejeitado(s)/pausado(s) selecionado(s).`);
+    };
+
+    const pausedTemplatesInView = useMemo(
+        () => filteredTemplates.filter(t => isPausedStatus(t.status)),
+        [filteredTemplates]
+    );
+
+    const selectAllPausedInView = () => {
+        if (pausedTemplatesInView.length === 0) {
+            showToast('Nenhum template pausado (FIRST_PAUSED / SECOND_PAUSED) nos filtros atuais.');
+            return;
+        }
+        setSelectedKeys(new Set(pausedTemplatesInView.map(getTemplateKey)));
+        showToast(`${pausedTemplatesInView.length} template(s) pausado(s) selecionado(s) para remoção de mídia e exclusão.`);
+    };
+
+    const handleCleanPausedBulk = async (targetList?: InfobipAccountTemplate[]) => {
+        const list = targetList || selectedTemplatesList;
+        if (list.length === 0) return;
+        if (!window.confirm(`Remover mídia (foto/vídeo), salvar e excluir ${list.length} template(s) selecionado(s) na Infobip/Meta?`)) {
+            return;
+        }
+        setIsCleaningPaused(true);
+        try {
+            const res = await templateService.cleanAndDeletePausedTemplates(list);
+            if (res.success) {
+                const deletedNames = new Set((res.deleted || []).map(d => d.name || d.id));
+                setTemplates(prev => prev.filter(t => !deletedNames.has(t.name) && !deletedNames.has(t.id)));
+                setSelectedKeys(new Set());
+                loadLifecycleJobs();
+                if (res.failedCount > 0) {
+                    showToast(`⚠️ ${res.deletedCount} limpo(s) e excluído(s), ${res.failedCount} falhou(aram).`);
+                } else {
+                    showToast(`✓ ${res.deletedCount} template(s) tiveram a mídia removida e foram excluídos!`);
+                }
+            } else {
+                showToast(`❌ Erro ao limpar pausados: ${res.error || 'Falha na API'}`);
+            }
+        } catch (err: any) {
+            showToast(`❌ Erro: ${err.message}`);
+        } finally {
+            setIsCleaningPaused(false);
+        }
+    };
+
+    const handleCancelAutoDelete = async (t: InfobipAccountTemplate) => {
+        const ok = await templateService.cancelAutoDelete(t.name, t._sender);
+        if (ok) {
+            setLifecycleJobs(prev => prev.map(j => j.template_name === t.name ? { ...j, auto_delete_at: null } : j));
+            showToast(`✓ Auto-exclusão de 1h cancelada para "${t.name}".`);
+        }
     };
 
     const selectedTemplatesList = useMemo(() => {
@@ -430,6 +540,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         filterSenderDropdown !== 'ALL' ||
         filterCategory !== 'ALL' ||
         filterFormat !== 'ALL' ||
+        filterAutoDeleteOnly ||
         dateRange !== 'all' ||
         startDate !== '' ||
         endDate !== '' ||
@@ -441,6 +552,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         setFilterSenderDropdown('ALL');
         setFilterCategory('ALL');
         setFilterFormat('ALL');
+        setFilterAutoDeleteOnly(false);
         setDateRange('all');
         setStartDate('');
         setEndDate('');
@@ -959,6 +1071,27 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                             </button>
                         )}
 
+                        {pausedTemplatesInView.length > 0 && (
+                            <button
+                                type="button"
+                                onClick={selectAllPausedInView}
+                                style={{
+                                    height: '28px',
+                                    padding: '0 10px',
+                                    fontSize: '11.5px',
+                                    fontWeight: 600,
+                                    borderRadius: '6px',
+                                    border: '1px solid #fde68a',
+                                    background: '#fffbeb',
+                                    color: '#b45309',
+                                    cursor: 'pointer'
+                                }}
+                                title="Seleciona todos os templates pausados (FIRST_PAUSED / SECOND_PAUSED) para remover mídia e excluir"
+                            >
+                                ⏸️ Selecionar Pausados ({pausedTemplatesInView.length})
+                            </button>
+                        )}
+
                         {metrics.rejected > 0 && (
                             <button
                                 type="button"
@@ -1001,6 +1134,18 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 <div style={{ display: 'flex', alignItems: 'center', gap: '6px', flexWrap: 'wrap' }}>
                     <span style={{ fontSize: '11.5px', color: 'var(--text-dim)', fontWeight: 500, marginRight: '2px' }}>Atalhos:</span>
                     {[
+                        {
+                            label: '⏸️ Pausados (First / Second)',
+                            active: filterStatus === 'PAUSED_GROUP',
+                            onClick: () => setFilterStatus(prev => prev === 'PAUSED_GROUP' ? 'ALL' : 'PAUSED_GROUP'),
+                            activeBg: '#fffbeb', activeColor: '#b45309', activeBorder: '#fcd34d'
+                        },
+                        {
+                            label: `⏱️ Auto-exclusão (1h)${lifecycleJobs.filter(j => j.auto_delete_at).length > 0 ? ` (${lifecycleJobs.filter(j => j.auto_delete_at).length})` : ''}`,
+                            active: filterAutoDeleteOnly,
+                            onClick: () => setFilterAutoDeleteOnly(prev => !prev),
+                            activeBg: '#fef2f2', activeColor: '#dc2626', activeBorder: '#fca5a5'
+                        },
                         {
                             label: '🚫 Rejeitados / Desativados',
                             active: filterStatus === 'REJECTED_GROUP',
@@ -1088,6 +1233,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                             style={{ height: '38px', fontSize: '0.82rem', fontWeight: 600 }}
                         >
                             <option value="ALL">Status: Todos</option>
+                            <option value="PAUSED_GROUP">⏸️ Pausados (FIRST / SECOND_PAUSED)</option>
                             <option value="APPROVED">✅ Aprovados (APPROVED)</option>
                             <option value="PENDING">⏳ Pendentes (PENDING)</option>
                             <option value="REJECTED_GROUP">🚫 Rejeitados / Desativados / Pausados</option>
@@ -1198,29 +1344,55 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                         </button>
                     </div>
 
-                    <button
-                        type="button"
-                        disabled={isDeleting}
-                        onClick={() => setConfirmBulkModal(selectedTemplatesList)}
-                        style={{
-                            height: '34px',
-                            padding: '0 16px',
-                            borderRadius: '6px',
-                            border: 'none',
-                            background: '#dc2626',
-                            color: '#ffffff',
-                            fontSize: '12.5px',
-                            fontWeight: 700,
-                            cursor: isDeleting ? 'not-allowed' : 'pointer',
-                            display: 'flex',
-                            alignItems: 'center',
-                            gap: '6px',
-                            boxShadow: '0 2px 6px rgba(220, 38, 38, 0.3)'
-                        }}
-                    >
-                        <Trash2 size={14} />
-                        Excluir em Massa ({selectedKeys.size})
-                    </button>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                        <button
+                            type="button"
+                            disabled={isDeleting || isCleaningPaused}
+                            onClick={() => handleCleanPausedBulk()}
+                            style={{
+                                height: '34px',
+                                padding: '0 14px',
+                                borderRadius: '6px',
+                                border: '1px solid #f59e0b',
+                                background: '#fffbeb',
+                                color: '#b45309',
+                                fontSize: '12.5px',
+                                fontWeight: 700,
+                                cursor: (isDeleting || isCleaningPaused) ? 'not-allowed' : 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '6px'
+                            }}
+                            title="Edita os templates removendo foto/vídeo, salva na Infobip e exclui em seguida"
+                        >
+                            <Sparkles size={14} />
+                            {isCleaningPaused ? 'Limpando mídia...' : `Remover Mídia e Excluir (${selectedKeys.size})`}
+                        </button>
+
+                        <button
+                            type="button"
+                            disabled={isDeleting || isCleaningPaused}
+                            onClick={() => setConfirmBulkModal(selectedTemplatesList)}
+                            style={{
+                                height: '34px',
+                                padding: '0 16px',
+                                borderRadius: '6px',
+                                border: 'none',
+                                background: '#dc2626',
+                                color: '#ffffff',
+                                fontSize: '12.5px',
+                                fontWeight: 700,
+                                cursor: (isDeleting || isCleaningPaused) ? 'not-allowed' : 'pointer',
+                                display: 'flex',
+                                alignItems: 'center',
+                                gap: '6px',
+                                boxShadow: '0 2px 6px rgba(220, 38, 38, 0.3)'
+                            }}
+                        >
+                            <Trash2 size={14} />
+                            Excluir em Massa ({selectedKeys.size})
+                        </button>
+                    </div>
                 </div>
             )}
 
@@ -1351,8 +1523,8 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                     </div>
                                     </div>
 
-                                    {/* Status Badge */}
-                                    <div>
+                                    {/* Status Badge + Auto-delete countdown */}
+                                    <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'flex-end', gap: '4px' }}>
                                         {isApproved && (
                                             <span className="badge badge-approved" style={{ height: '20px', padding: '0 6px', fontSize: '11px' }}>
                                                 <CheckCircle2 size={11} />
@@ -1368,7 +1540,7 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                         {isRejected && (
                                             <span className="badge badge-rejected" style={{ height: '20px', padding: '0 6px', fontSize: '11px' }}>
                                                 <AlertTriangle size={11} />
-                                                Rejeitado
+                                                {t.status}
                                             </span>
                                         )}
                                         {!isApproved && !isPending && !isRejected && (
@@ -1376,6 +1548,26 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                 {t.status}
                                             </span>
                                         )}
+                                        {(() => {
+                                            const cd = formatCountdown(lifecycleByTemplateName.get(t.name)?.auto_delete_at);
+                                            if (!cd) return null;
+                                            return (
+                                                <span style={{
+                                                    display: 'inline-flex',
+                                                    alignItems: 'center',
+                                                    gap: '3px',
+                                                    fontSize: '10px',
+                                                    fontWeight: 700,
+                                                    color: '#dc2626',
+                                                    background: '#fef2f2',
+                                                    border: '1px solid #fecaca',
+                                                    padding: '1px 5px',
+                                                    borderRadius: '4px'
+                                                }}>
+                                                    <Clock size={9} /> {cd}
+                                                </span>
+                                            );
+                                        })()}
                                     </div>
                                 </div>
 
@@ -1576,6 +1768,9 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                     const tKey = getTemplateKey(t);
                                     const isSelected = selectedKeys.has(tKey);
                                     const isDeletingThis = deletingKey === tKey;
+                                    const lifeJob = lifecycleByTemplateName.get(t.name);
+                                    const countdown = formatCountdown(lifeJob?.auto_delete_at);
+                                    const isRowPaused = isPausedStatus(t.status);
                                     return (
                                         <tr
                                             key={tKey || idx}
@@ -1616,10 +1811,40 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                     <span className="badge" style={{ background: '#fffbeb', color: '#b45309', border: '1px solid #fde68a' }}>
                                                         Pendente
                                                     </span>
+                                                ) : isRowPaused ? (
+                                                    <span className="badge" style={{ background: '#fffbeb', color: '#d97706', border: '1px solid #fcd34d' }}>
+                                                        ⏸️ {t.status}
+                                                    </span>
                                                 ) : (
                                                     <span className="badge" style={{ background: '#fef2f2', color: '#dc2626', border: '1px solid #fecaca' }}>
                                                         {t.status === 'REJECTED' ? 'Rejeitado' : t.status}
                                                     </span>
+                                                )}
+                                                {countdown && (
+                                                    <div style={{
+                                                        marginTop: '4px',
+                                                        display: 'inline-flex',
+                                                        alignItems: 'center',
+                                                        gap: '4px',
+                                                        fontSize: '10.5px',
+                                                        fontWeight: 700,
+                                                        color: '#dc2626',
+                                                        background: '#fef2f2',
+                                                        border: '1px solid #fecaca',
+                                                        padding: '1px 6px',
+                                                        borderRadius: '4px'
+                                                    }}>
+                                                        <Clock size={10} />
+                                                        <span>{countdown}</span>
+                                                        <button
+                                                            type="button"
+                                                            onClick={() => handleCancelAutoDelete(t)}
+                                                            style={{ background: 'none', border: 'none', color: '#991b1b', cursor: 'pointer', padding: '0 2px', fontWeight: 800 }}
+                                                            title="Cancelar auto-exclusão de 1h"
+                                                        >
+                                                            ✕
+                                                        </button>
+                                                    </div>
                                                 )}
                                             </td>
 
@@ -1704,6 +1929,30 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                     >
                                                         Detalhes
                                                     </button>
+                                                    {isRowPaused && (
+                                                        <button
+                                                            type="button"
+                                                            disabled={isCleaningPaused}
+                                                            onClick={() => handleCleanPausedBulk([t])}
+                                                            style={{
+                                                                padding: '4px 8px',
+                                                                fontSize: '0.72rem',
+                                                                borderRadius: '6px',
+                                                                border: '1px solid #fcd34d',
+                                                                background: '#fffbeb',
+                                                                color: '#b45309',
+                                                                fontWeight: 600,
+                                                                cursor: isCleaningPaused ? 'not-allowed' : 'pointer',
+                                                                display: 'inline-flex',
+                                                                alignItems: 'center',
+                                                                gap: '4px'
+                                                            }}
+                                                            title="Remover mídia, salvar e excluir template pausado"
+                                                        >
+                                                            <Sparkles size={12} />
+                                                            Limpar + Excluir
+                                                        </button>
+                                                    )}
                                                     <button
                                                         type="button"
                                                         disabled={isDeletingThis}

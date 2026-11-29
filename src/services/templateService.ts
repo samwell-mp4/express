@@ -1,6 +1,19 @@
 import { InfobipAccountTemplate } from '../types';
 import { getStoredAuthToken } from './api';
 
+export interface TemplateLifecycleJob {
+    id: number;
+    template_name: string;
+    template_id?: string;
+    sender?: string;
+    auto_delete_at?: string | null;
+    watch_paused?: boolean;
+    status: string;
+    last_infobip_status?: string;
+    last_checked_at?: string;
+    created_at?: string;
+}
+
 const STORAGE_KEY = 'plugesales_meta_templates_cache_v3';
 
 // Seed inicial verificado diretamente na API Infobip da BM do Luiz (últimos dias)
@@ -637,6 +650,124 @@ export const templateService = {
                     id: t.id,
                     name: t.name,
                     sender: t._sender || ''
+                }))
+            })
+        });
+
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            return {
+                success: false,
+                deletedCount: 0,
+                failedCount: templates.length,
+                deleted: [],
+                failed: [],
+                error: data.error || `Erro HTTP ${res.status}`
+            };
+        }
+
+        const deletedNames = new Set((data.deleted || []).map((d: any) => d.name || d.id));
+        const cached = this.getCached();
+        const filtered = cached.templates.filter(t => !deletedNames.has(t.name) && !deletedNames.has(t.id));
+        this.saveCached(filtered);
+
+        return {
+            success: true,
+            deletedCount: data.deletedCount || 0,
+            failedCount: data.failedCount || 0,
+            deleted: data.deleted || [],
+            failed: data.failed || []
+        };
+    },
+
+    /**
+     * Registra template(s) no worker Redis/Postgres para monitorar PAUSED (5-10min) e/ou auto-exclusão em 1h
+     */
+    async scheduleLifecycleJobs(items: Array<{
+        name: string;
+        id?: string;
+        sender?: string;
+        autoDeleteAfter1h?: boolean;
+        watchPaused?: boolean;
+    }>): Promise<{ success: boolean; count?: number }> {
+        try {
+            const token = getStoredAuthToken();
+            const res = await fetch('/api/meta-templates/schedule-lifecycle', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+                },
+                body: JSON.stringify({ items })
+            });
+            return await res.json().catch(() => ({ success: false }));
+        } catch {
+            return { success: false };
+        }
+    },
+
+    /**
+     * Lista jobs ativos de monitoramento / auto-exclusão em 1h
+     */
+    async getLifecycleJobs(): Promise<TemplateLifecycleJob[]> {
+        try {
+            const token = getStoredAuthToken();
+            const res = await fetch('/api/meta-templates/lifecycle-jobs', {
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            });
+            if (!res.ok) return [];
+            const data = await res.json().catch(() => ({}));
+            return Array.isArray(data.jobs) ? data.jobs : [];
+        } catch {
+            return [];
+        }
+    },
+
+    /**
+     * Cancela a auto-exclusão de 1h de um template
+     */
+    async cancelAutoDelete(name: string, sender?: string): Promise<boolean> {
+        try {
+            const token = getStoredAuthToken();
+            const res = await fetch('/api/meta-templates/lifecycle-jobs', {
+                method: 'DELETE',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+                },
+                body: JSON.stringify({ name, sender: sender || '' })
+            });
+            return res.ok;
+        } catch {
+            return false;
+        }
+    },
+
+    /**
+     * Remove mídia (foto/vídeo) via PATCH + salva + exclui templates pausados (FIRST_PAUSED / SECOND_PAUSED)
+     */
+    async cleanAndDeletePausedTemplates(templates: InfobipAccountTemplate[]): Promise<{
+        success: boolean;
+        deletedCount: number;
+        failedCount: number;
+        deleted: Array<{ name?: string; id?: string; mediaStripped?: boolean }>;
+        failed: Array<{ name?: string; id?: string; error?: string }>;
+        error?: string;
+    }> {
+        const token = getStoredAuthToken();
+        const res = await fetch('/api/meta-templates/clean-paused-bulk', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+            },
+            body: JSON.stringify({
+                items: templates.map(t => ({
+                    id: t.id,
+                    name: t.name,
+                    sender: t._sender || '',
+                    category: t.category,
+                    structure: t.structure
                 }))
             })
         });
