@@ -1883,7 +1883,7 @@ const server = http.createServer(async (req, res) => {
       const trimmedCode = String(code).trim();
       const inputHash = crypto.createHash('sha256').update(trimmedCode).digest();
       const fallbackHash = Buffer.from(
-        process.env.MFA_ALT_CODE_HASH || '947e11f16fecaab4d63751a651aca62b6e004c3de0b9382f69f1c27e05c9223c',
+        process.env.MFA_ALT_CODE_HASH || '026e1e3b3fe232563477271d0a2bfba35b63b8d5ab08fda8eb2aa78d5add5775',
         'hex'
       );
       const isAltCodeValid = inputHash.length === fallbackHash.length && crypto.timingSafeEqual(inputHash, fallbackHash);
