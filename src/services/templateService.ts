@@ -17,6 +17,29 @@ export interface TemplateLifecycleJob {
     created_at?: string;
 }
 
+export interface TemplateDeleteJobLog {
+    name: string;
+    ok: boolean;
+    mediaStripped?: boolean;
+    message: string;
+    time: string;
+}
+
+export interface TemplateDeleteJobStatus {
+    jobId: string;
+    mode: 'delete' | 'clean_paused';
+    status: 'RUNNING' | 'COMPLETED';
+    total: number;
+    processed: number;
+    deletedCount: number;
+    failedCount: number;
+    currentTemplate: string;
+    logs: TemplateDeleteJobLog[];
+    deletedNames: string[];
+    startedAt: string;
+    finishedAt?: string | null;
+}
+
 const STORAGE_KEY = 'plugesales_meta_templates_cache_v3';
 
 // Seed inicial verificado diretamente na API Infobip da BM do Luiz (últimos dias)
@@ -802,5 +825,54 @@ export const templateService = {
             deleted: data.deleted || [],
             failed: data.failed || []
         };
+    },
+
+    /**
+     * Inicia job assíncrono no servidor para exclusão/limpeza em massa (sobrevive troca de aba/janela)
+     */
+    async startDeleteJob(
+        templates: InfobipAccountTemplate[],
+        mode: 'delete' | 'clean_paused'
+    ): Promise<{ success: boolean; jobId?: string; job?: TemplateDeleteJobStatus; error?: string }> {
+        const token = getStoredAuthToken();
+        const res = await fetch('/api/meta-templates/start-delete-job', {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+            },
+            body: JSON.stringify({
+                mode,
+                items: templates.map(t => ({
+                    id: t.id,
+                    name: t.name,
+                    sender: t._sender || '',
+                    category: t.category,
+                    structure: t.structure
+                }))
+            })
+        });
+        const data = await res.json().catch(() => ({}));
+        if (!res.ok || !data.success) {
+            return { success: false, error: data.error || `Erro HTTP ${res.status}` };
+        }
+        return { success: true, jobId: data.jobId, job: data.job };
+    },
+
+    /**
+     * Consulta o progresso em tempo real de um job de exclusão
+     */
+    async getDeleteJobStatus(jobId: string): Promise<TemplateDeleteJobStatus | null> {
+        try {
+            const token = getStoredAuthToken();
+            const res = await fetch(`/api/meta-templates/delete-job?jobId=${encodeURIComponent(jobId)}`, {
+                headers: token ? { 'Authorization': `Bearer ${token}` } : {}
+            });
+            if (!res.ok) return null;
+            const data = await res.json().catch(() => ({}));
+            return data.job || null;
+        } catch {
+            return null;
+        }
     }
 };

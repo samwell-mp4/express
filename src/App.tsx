@@ -16,16 +16,17 @@ import { MediaHostingManager } from './components/MediaHostingManager';
 import { LinkRotatorManager } from './components/LinkRotatorManager';
 import { EmbeddedSenderSignup } from './components/EmbeddedSenderSignup';
 import { FolderOpen, Bookmark, Copy, X, Search, CheckCircle2, Trash2 } from 'lucide-react';
-import { ParsedContact, SenderConfig, PlaceholderMapping, RedisQueueStatus, AppTab, ClientSubmission } from './types';
+import { ParsedContact, SenderConfig, PlaceholderMapping, RedisQueueStatus, AppTab, ClientSubmission, InfobipAccountTemplate } from './types';
 import { api } from './services/api';
 import { wabaStorage } from './services/wabaStorage';
 import { bmSheetService } from './services/bmSheetService';
-import { templateService } from './services/templateService';
+import { templateService, TemplateDeleteJobStatus } from './services/templateService';
 import { templateHelper } from './services/templateHelper';
 import { clientSubmissionStorage } from './services/clientSubmissionStorage';
 import { safeStorage } from './services/safeStorage';
 import { Login } from './components/Login';
 import { SecurityComplianceModal } from './components/SecurityComplianceModal';
+import { TemplateDeleteProgressModal } from './components/TemplateDeleteProgressModal';
 
 // Invalidação global forçada de todas as sessões anteriores (Logout geral)
 const SESSION_REVOCATION_KEY = 'fast_dispatch_session_revoked_2026_11_12_v1';
@@ -73,6 +74,64 @@ export const App: React.FC = () => {
 
     // Modal de Configurações da Conta
     const [isSecurityModalOpen, setIsSecurityModalOpen] = useState(false);
+
+    // Job global de exclusão/limpeza de templates (continua rodando e visível em todas as abas)
+    const [activeDeleteJob, setActiveDeleteJob] = useState<TemplateDeleteJobStatus | null>(null);
+    const [isDeleteJobMinimized, setIsDeleteJobMinimized] = useState<boolean>(false);
+
+    useEffect(() => {
+        const savedJobId = safeStorage.getItem('active_template_delete_job_id');
+        if (savedJobId) {
+            templateService.getDeleteJobStatus(savedJobId).then(job => {
+                if (job && job.status === 'RUNNING') {
+                    setActiveDeleteJob(job);
+                    setIsDeleteJobMinimized(true);
+                } else {
+                    safeStorage.removeItem('active_template_delete_job_id');
+                }
+            });
+        }
+    }, []);
+
+    useEffect(() => {
+        if (!activeDeleteJob || activeDeleteJob.status !== 'RUNNING') return;
+        let cancelled = false;
+
+        const poll = async () => {
+            const updated = await templateService.getDeleteJobStatus(activeDeleteJob.jobId);
+            if (cancelled || !updated) return;
+            setActiveDeleteJob(updated);
+            if (updated.status === 'COMPLETED') {
+                safeStorage.removeItem('active_template_delete_job_id');
+                if (updated.deletedNames && updated.deletedNames.length > 0) {
+                    const delSet = new Set(updated.deletedNames);
+                    const cached = templateService.getCached();
+                    templateService.saveCached(cached.templates.filter(t => !delSet.has(t.name) && !delSet.has(t.id)));
+                }
+                window.dispatchEvent(new CustomEvent('meta_templates_deleted', { detail: updated.deletedNames || [] }));
+            }
+        };
+
+        const timer = setInterval(poll, 1200);
+        return () => {
+            cancelled = true;
+            clearInterval(timer);
+        };
+    }, [activeDeleteJob?.jobId, activeDeleteJob?.status]);
+
+    const handleStartTemplateDeleteJob = async (
+        templatesToProcess: InfobipAccountTemplate[],
+        mode: 'delete' | 'clean_paused'
+    ) => {
+        const res = await templateService.startDeleteJob(templatesToProcess, mode);
+        if (res.success && res.job) {
+            safeStorage.setItem('active_template_delete_job_id', res.job.jobId);
+            setIsDeleteJobMinimized(false);
+            setActiveDeleteJob(res.job);
+        } else {
+            alert(res.error || 'Erro ao iniciar exclusão em segundo plano.');
+        }
+    };
 
     // Active Campaign / Contacts State
     const [contacts, setContacts] = useState<ParsedContact[]>([]);
@@ -576,6 +635,7 @@ export const App: React.FC = () => {
                 {activeTab === 'templates' && (
                     <TemplateGallery 
                         onSelectTemplateForDispatch={handleSelectTemplateForDispatch}
+                        onStartDeleteJob={handleStartTemplateDeleteJob}
                     />
                 )}
 
@@ -1024,6 +1084,19 @@ export const App: React.FC = () => {
                 isOpen={isSecurityModalOpen} 
                 onClose={() => setIsSecurityModalOpen(false)} 
             />
+
+            {/* Modal / Widget Flutuante Global de Exclusão de Templates */}
+            {activeDeleteJob && (
+                <TemplateDeleteProgressModal
+                    job={activeDeleteJob}
+                    isMinimized={isDeleteJobMinimized}
+                    onToggleMinimize={() => setIsDeleteJobMinimized(prev => !prev)}
+                    onClose={() => {
+                        safeStorage.removeItem('active_template_delete_job_id');
+                        setActiveDeleteJob(null);
+                    }}
+                />
+            )}
         </div>
     );
 };

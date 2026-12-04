@@ -1347,6 +1347,33 @@ async function findInfobipTemplateOwner(templateName, templateId, rawSender) {
   return null;
 }
 
+async function tryDeleteOnSender(sender, templateId, templateName) {
+  const targets = [];
+  if (templateId && /^\d+$/.test(String(templateId))) {
+    targets.push(`/whatsapp/2/senders/${sender}/templates/${encodeURIComponent(templateId)}`);
+  }
+  if (templateName) {
+    targets.push(`/whatsapp/2/senders/${sender}/templates/${encodeURIComponent(templateName)}`);
+  }
+  if (templateId && !/^\d+$/.test(String(templateId)) && templateId !== templateName) {
+    targets.push(`/whatsapp/2/senders/${sender}/templates/${encodeURIComponent(templateId)}`);
+  }
+
+  let lastErr = null;
+  for (const pathUrl of targets) {
+    try {
+      const resDel = await deleteJson(INFOBIP_BASE_URL, pathUrl, INFOBIP_API_KEY);
+      if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
+        return { ok: true, sender, pathUrl };
+      }
+      lastErr = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+    } catch (e) {
+      lastErr = e.message;
+    }
+  }
+  return { ok: false, error: lastErr };
+}
+
 async function deleteInfobipTemplate(item) {
   const templateName = String(item?.name || item?.templateName || '').trim();
   const templateId = String(item?.id || '').trim();
@@ -1364,39 +1391,23 @@ async function deleteInfobipTemplate(item) {
 
   let lastError = null;
   for (const s of candidateSenders) {
-    if (!templateName) break;
-    try {
-      const resDel = await deleteJson(
-        INFOBIP_BASE_URL,
-        `/whatsapp/2/senders/${s}/templates/${encodeURIComponent(templateName)}`,
-        INFOBIP_API_KEY
-      );
-      if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
-        return { ok: true, name: templateName, id: templateId, sender: s };
-      }
-      lastError = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
-    } catch (e) {
-      lastError = e.message;
+    const attempt = await tryDeleteOnSender(s, templateId, templateName);
+    if (attempt.ok) {
+      return { ok: true, name: templateName || templateId, id: templateId, sender: s };
     }
+    lastError = attempt.error;
   }
 
   // Descobre o sender real consultando todos os remetentes cadastrados na Infobip
   const owner = await findInfobipTemplateOwner(templateName, templateId, rawSender);
   if (owner && owner.sender) {
     const targetName = owner.template?.name || templateName;
-    try {
-      const resDel = await deleteJson(
-        INFOBIP_BASE_URL,
-        `/whatsapp/2/senders/${owner.sender}/templates/${encodeURIComponent(targetName)}`,
-        INFOBIP_API_KEY
-      );
-      if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
-        return { ok: true, name: targetName, id: String(owner.template?.id || templateId), sender: owner.sender };
-      }
-      lastError = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
-    } catch (e) {
-      lastError = e.message;
+    const targetId = String(owner.template?.id || templateId || '');
+    const attempt = await tryDeleteOnSender(owner.sender, targetId, targetName);
+    if (attempt.ok) {
+      return { ok: true, name: targetName, id: targetId, sender: owner.sender };
     }
+    lastError = attempt.error;
   }
 
   // Fallback v1
@@ -3983,6 +3994,142 @@ const server = http.createServer(async (req, res) => {
         );
       }
       return sendJson({ success: true });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+const templateDeleteJobs = new Map();
+
+async function saveDeleteJobSnapshot(job) {
+  templateDeleteJobs.set(job.jobId, job);
+  if (isRedisConnected) {
+    await redisClient.setEx(`template_delete_job:${job.jobId}`, 7200, JSON.stringify(job)).catch(() => {});
+  }
+}
+
+async function runDeleteJobInBackground(jobId, items, mode, operatorName, clientIp) {
+  const job = templateDeleteJobs.get(jobId);
+  if (!job) return;
+
+  for (const item of items) {
+    const tName = String(item?.name || item?.templateName || item?.id || 'template').trim();
+    job.currentTemplate = tName;
+    await saveDeleteJobSnapshot(job);
+
+    let r;
+    if (mode === 'clean_paused') {
+      r = await stripMediaAndDeleteInfobipTemplate(item);
+    } else {
+      r = await deleteInfobipTemplate(item);
+    }
+
+    job.processed += 1;
+    if (r.ok) {
+      job.deletedCount += 1;
+      if (r.name) job.deletedNames.push(r.name);
+      job.logs.unshift({
+        name: tName,
+        ok: true,
+        mediaStripped: Boolean(r.mediaStripped),
+        message: r.mediaStripped ? 'Mídia removida, salvo e excluído na Infobip' : 'Excluído com sucesso na Infobip',
+        time: new Date().toLocaleTimeString('pt-BR')
+      });
+      if (isPostgresConnected && r.name) {
+        const reason = mode === 'clean_paused'
+          ? (r.mediaStripped ? 'MANUAL_CLEAN_PAUSED_MEDIA_STRIPPED' : 'MANUAL_CLEAN_PAUSED')
+          : 'MANUAL_BULK_DELETE';
+        await pgPool.query(
+          `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, completed_at, created_by)
+           VALUES ($1, $2, $3, 'COMPLETED', $4, CURRENT_TIMESTAMP, $5)
+           ON CONFLICT (template_name, sender)
+           DO UPDATE SET status = 'COMPLETED', reason = $4, completed_at = CURRENT_TIMESTAMP`,
+          [r.name, String(r.id || ''), String(r.sender || ''), reason, operatorName || 'Operador']
+        ).catch(() => {});
+      }
+    } else {
+      job.failedCount += 1;
+      job.logs.unshift({
+        name: tName,
+        ok: false,
+        message: r.error || 'Erro ao excluir na Infobip',
+        time: new Date().toLocaleTimeString('pt-BR')
+      });
+    }
+    if (job.logs.length > 200) job.logs.length = 200;
+    await saveDeleteJobSnapshot(job);
+  }
+
+  job.status = 'COMPLETED';
+  job.currentTemplate = '';
+  job.finishedAt = new Date().toISOString();
+  await saveDeleteJobSnapshot(job);
+  clearMetaTemplatesCache();
+  await recordAuditLog(
+    null,
+    operatorName || 'Operador',
+    mode === 'clean_paused' ? 'CLEAN_PAUSED_JOB_COMPLETED' : 'BULK_DELETE_JOB_COMPLETED',
+    'meta_templates',
+    { jobId, total: job.total, deletedCount: job.deletedCount, failedCount: job.failedCount },
+    clientIp || '127.0.0.1'
+  ).catch(() => {});
+}
+
+  // Iniciar job de exclusão em segundo plano (continua mesmo se usuário trocar de aba/janela)
+  if (pathname === '/api/meta-templates/start-delete-job' && req.method === 'POST') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const items = Array.isArray(body.items) ? body.items : [];
+      const mode = body.mode === 'clean_paused' ? 'clean_paused' : 'delete';
+      if (items.length === 0) {
+        return sendError('Nenhum template informado para exclusão.', 400);
+      }
+
+      const jobId = `del_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const job = {
+        jobId,
+        mode,
+        status: 'RUNNING',
+        total: items.length,
+        processed: 0,
+        deletedCount: 0,
+        failedCount: 0,
+        currentTemplate: items[0]?.name || '',
+        logs: [],
+        deletedNames: [],
+        startedAt: new Date().toISOString(),
+        finishedAt: null
+      };
+
+      await saveDeleteJobSnapshot(job);
+      // Dispara em segundo plano sem bloquear a resposta HTTP
+      setImmediate(() => {
+        runDeleteJobInBackground(jobId, items, mode, currentUser?.name || 'Operador', clientIp);
+      });
+
+      return sendJson({ success: true, jobId, job });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  // Consultar progresso em tempo real do job de exclusão
+  if (pathname === '/api/meta-templates/delete-job' && req.method === 'GET') {
+    try {
+      authenticateToken(req);
+      const jobId = urlObj.searchParams.get('jobId') || '';
+      if (!jobId) return sendError('jobId obrigatório.', 400);
+
+      let job = templateDeleteJobs.get(jobId);
+      if (!job && isRedisConnected) {
+        const raw = await redisClient.get(`template_delete_job:${jobId}`).catch(() => null);
+        if (raw) {
+          try { job = JSON.parse(raw); } catch {}
+        }
+      }
+      if (!job) return sendError('Job de exclusão não encontrado ou expirado.', 404);
+      return sendJson({ success: true, job });
     } catch (err) {
       return sendError(err.message, err.status || 500);
     }

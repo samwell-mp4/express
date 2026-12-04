@@ -12,6 +12,7 @@ import { templateService, TemplateLifecycleJob } from '../services/templateServi
 
 interface TemplateGalleryProps {
     onSelectTemplateForDispatch?: (templateName: string) => void;
+    onStartDeleteJob?: (templates: InfobipAccountTemplate[], mode: 'delete' | 'clean_paused') => void;
 }
 
 type DateRangePreset = 'today' | '7days' | '14days' | '30days' | 'older30' | 'older60' | 'all' | 'custom';
@@ -19,7 +20,8 @@ type DateRangePreset = 'today' | '7days' | '14days' | '30days' | 'older30' | 'ol
 const getTemplateKey = (t: InfobipAccountTemplate) => `${t.name}::${t._sender || t.id || ''}`;
 
 export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
-    onSelectTemplateForDispatch
+    onSelectTemplateForDispatch,
+    onStartDeleteJob
 }) => {
     // State
     const [templates, setTemplates] = useState<InfobipAccountTemplate[]>([]);
@@ -122,6 +124,18 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
 
         syncTemplates(false);
         loadLifecycleJobs();
+
+        const onDeleted = (e: Event) => {
+            const deletedList = (e as CustomEvent<string[]>).detail || [];
+            if (deletedList.length > 0) {
+                const delSet = new Set(deletedList);
+                setTemplates(prev => prev.filter(t => !delSet.has(t.name) && !delSet.has(t.id)));
+            }
+            setSelectedKeys(new Set());
+            loadLifecycleJobs();
+        };
+        window.addEventListener('meta_templates_deleted', onDeleted);
+        return () => window.removeEventListener('meta_templates_deleted', onDeleted);
     }, []);
 
     // Timer de contagem regressiva (1s) somente quando há jobs com auto_delete_at
@@ -362,6 +376,11 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         if (!window.confirm(`Remover mídia (foto/vídeo), salvar e excluir ${list.length} template(s) selecionado(s) na Infobip/Meta?`)) {
             return;
         }
+        if (onStartDeleteJob) {
+            onStartDeleteJob(list, 'clean_paused');
+            setSelectedKeys(new Set());
+            return;
+        }
         setIsCleaningPaused(true);
         try {
             const res = await templateService.cleanAndDeletePausedTemplates(list);
@@ -441,6 +460,13 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     // Bulk Delete
     const handleExecuteBulkDelete = async () => {
         if (!confirmBulkModal || confirmBulkModal.length === 0) return;
+        if (onStartDeleteJob) {
+            const list = [...confirmBulkModal];
+            setConfirmBulkModal(null);
+            setSelectedKeys(new Set());
+            onStartDeleteJob(list, 'delete');
+            return;
+        }
         setIsDeleting(true);
         try {
             const res = await templateService.bulkDeleteTemplates(confirmBulkModal);
@@ -576,6 +602,37 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
 
     return (
         <div style={{ display: 'flex', flexDirection: 'column', gap: '20px' }}>
+            {/* Overlay de bloqueio em exclusão individual */}
+            {deletingKey && (
+                <div style={{
+                    position: 'fixed',
+                    inset: 0,
+                    background: 'rgba(15, 23, 42, 0.55)',
+                    backdropFilter: 'blur(3px)',
+                    zIndex: 99998,
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    padding: '20px'
+                }}>
+                    <div style={{
+                        background: '#ffffff',
+                        padding: '22px 28px',
+                        borderRadius: '12px',
+                        boxShadow: '0 20px 35px rgba(0,0,0,0.25)',
+                        display: 'flex',
+                        alignItems: 'center',
+                        gap: '12px',
+                        fontSize: '14px',
+                        fontWeight: 700,
+                        color: '#0f172a'
+                    }}>
+                        <RefreshCw size={20} className="spin-animation" color="#dc2626" />
+                        <span>Excluindo template na Infobip... Aguarde</span>
+                    </div>
+                </div>
+            )}
+
             {/* Toast Notification */}
             {toastMessage && (
                 <div style={{

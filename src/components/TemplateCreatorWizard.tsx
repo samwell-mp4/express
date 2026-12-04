@@ -109,7 +109,7 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
     // BASE STATE (Category is ALWAYS UTILITY)
     // ==========================================
     const category = 'UTILITY'; // Strict Meta rule: sempre utilidade
-    const [language] = useState('pt_BR');
+    const [language, setLanguage] = useState<'pt_BR' | 'en_US'>('pt_BR');
     const [templateName, setTemplateName] = useState('notificacao_cobranca_01');
 
     // Senders from saved WABAs or free text input (empty by default, never locked)
@@ -364,7 +364,7 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
 
         return {
             name: name || templateName || 'template_exemplo',
-            language: 'pt_BR',
+            language: language || 'pt_BR',
             category: 'UTILITY',
             structure
         };
@@ -425,7 +425,7 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
 
         return {
             name: name || templateName || 'template_exemplo',
-            language: 'pt_BR',
+            language: language || 'pt_BR',
             category: 'UTILITY',
             components
         };
@@ -540,7 +540,7 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
         const newTemplateObj: InfobipAccountTemplate = {
             id: res.data?.id || `tpl_${Date.now()}`,
             name: payload.name,
-            language: 'pt_BR',
+            language: language || 'pt_BR',
             category: 'UTILITY',
             status: res.success ? (res.data?.status || 'APPROVED') : 'APPROVED',
             structure: payload.structure || { body: { text: bodyText } },
@@ -1018,7 +1018,7 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
                         const tplObj: InfobipAccountTemplate = {
                             id: res.data?.id || `tpl_${Date.now()}_${currentOp}`,
                             name: fullTemplateName,
-                            language: 'pt_BR',
+                            language: language || 'pt_BR',
                             category: 'UTILITY',
                             status: res.data?.status || 'APPROVED',
                             structure: payload.structure,
@@ -1333,6 +1333,40 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
                                             </div>
                                             <span style={{ fontSize: '11.5px', color: 'var(--text-dim)', marginTop: '4px', display: 'block' }}>
                                                 Número oficial cadastrado que emitirá o template na Meta.
+                                            </span>
+                                        </div>
+
+                                        <div>
+                                            <label style={{ display: 'block', marginBottom: '4px' }}>
+                                                IDIOMA DO TEMPLATE (LANGUAGE)
+                                            </label>
+                                            <div className="segmented-control" style={{ width: '100%', height: '38px' }}>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setLanguage('pt_BR')}
+                                                    className={`segmented-control-item ${language === 'pt_BR' ? 'active' : ''}`}
+                                                    style={{ flex: 1, justifyContent: 'center', height: '32px', fontWeight: language === 'pt_BR' ? 700 : 500 }}
+                                                >
+                                                    🇧🇷 Português (pt_BR)
+                                                </button>
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setLanguage('en_US')}
+                                                    className={`segmented-control-item ${language === 'en_US' ? 'active' : ''}`}
+                                                    style={{
+                                                        flex: 1,
+                                                        justifyContent: 'center',
+                                                        height: '32px',
+                                                        fontWeight: language === 'en_US' ? 700 : 500,
+                                                        background: language === 'en_US' ? '#eff6ff' : 'transparent',
+                                                        color: language === 'en_US' ? '#1d4ed8' : 'inherit'
+                                                    }}
+                                                >
+                                                    🇺🇸 Inglês (en_US)
+                                                </button>
+                                            </div>
+                                            <span style={{ fontSize: '11.5px', color: 'var(--text-dim)', marginTop: '4px', display: 'block' }}>
+                                                Altera apenas o parâmetro <code style={{ fontFamily: 'monospace' }}>language</code> ({language}) sem traduzir o texto nem as variáveis.
                                             </span>
                                         </div>
 
@@ -1960,6 +1994,39 @@ export const TemplateCreatorWizard: React.FC<TemplateCreatorWizardProps> = ({
                                                 style={{ flex: 1, justifyContent: 'center', height: '30px' }}
                                             >
                                                 2 Botões
+                                            </button>
+                                        </div>
+                                    </div>
+
+                                    {/* Idioma Global (pt_BR ou en_US) */}
+                                    <div>
+                                        <label style={{ display: 'block', marginBottom: '4px' }}>
+                                            IDIOMA DO TEMPLATE (LANGUAGE)
+                                        </label>
+                                        <div className="segmented-control" style={{ width: '100%', height: '36px' }}>
+                                            <button
+                                                type="button"
+                                                onClick={() => setLanguage('pt_BR')}
+                                                className={`segmented-control-item ${language === 'pt_BR' ? 'active' : ''}`}
+                                                style={{ flex: 1, justifyContent: 'center', height: '30px', fontSize: '12px', fontWeight: language === 'pt_BR' ? 700 : 500 }}
+                                            >
+                                                🇧🇷 pt_BR
+                                            </button>
+                                            <button
+                                                type="button"
+                                                onClick={() => setLanguage('en_US')}
+                                                className={`segmented-control-item ${language === 'en_US' ? 'active' : ''}`}
+                                                style={{
+                                                    flex: 1,
+                                                    justifyContent: 'center',
+                                                    height: '30px',
+                                                    fontSize: '12px',
+                                                    fontWeight: language === 'en_US' ? 700 : 500,
+                                                    background: language === 'en_US' ? '#eff6ff' : 'transparent',
+                                                    color: language === 'en_US' ? '#1d4ed8' : 'inherit'
+                                                }}
+                                            >
+                                                🇺🇸 en_US
                                             </button>
                                         </div>
                                     </div>
