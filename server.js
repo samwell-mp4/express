@@ -4486,11 +4486,15 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
         return sendError('Campos obrigatórios: businessAccountId, countryCode, phoneNumber, displayName', 400);
       }
 
-      const cleanWabaId = String(businessAccountId).trim();
+      const cleanWabaId = String(businessAccountId).replace(/\D/g, '');
       const cleanCountry = String(countryCode).replace(/\D/g, '');
       const cleanPhone = String(phoneNumber).replace(/\D/g, '');
       const cleanHost = sanitizeInfobipHost(baseUrl);
       const activeKey = apiKey || INFOBIP_API_KEY;
+
+      if (!cleanWabaId) {
+        return sendError('WABA ID inválido. Informe apenas os dígitos numéricos do ID da Conta do WhatsApp.', 400);
+      }
 
       const payload = {
         countryCode: cleanCountry,
@@ -4510,7 +4514,9 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
                      infobipRes.message ||
                      infobipRes.description;
 
-        if (!errMsg || errMsg === 'Something went wrong. Please contact support.') {
+        if (errMsg && (errMsg.includes('Unsupported request - method type: post') || errMsg.includes('GraphMethodException'))) {
+          errMsg = `A Meta recusou o cadastro para o ID "${cleanWabaId}" (Unsupported request - method type: post). Isso acontece quando: (1) o ID informado é o ID do Gerenciador de Negócios (BM) ou Phone Number ID em vez do WABA ID (ID da Conta do WhatsApp), OU (2) esta WABA ainda não foi vinculada à sua conta Infobip pelo fluxo oficial do Portal Infobip (Embedded Signup Meta). Vincule a WABA no Portal Infobip primeiro ou selecione uma WABA já vinculada.`;
+        } else if (!errMsg || errMsg === 'Something went wrong. Please contact support.') {
           if (infobipRes.statusCode === 404) {
             errMsg = `WABA ID ${cleanWabaId} não encontrado na Infobip (404). O ID digitado não existe ou não está vinculado à sua conta Infobip. Certifique-se de que informou o ID da Conta do WhatsApp (WABA ID) e não o ID da Business Manager (BM) do Meta.`;
           } else if (infobipRes.statusCode === 500 || infobipRes.requestError?.serviceException?.messageId === 'GENERAL_ERROR') {

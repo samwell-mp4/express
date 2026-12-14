@@ -540,26 +540,29 @@ export const EmbeddedSenderSignup: React.FC<EmbeddedSenderSignupProps> = ({
                                     </p>
                                     <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
                                         <span style={{ fontSize: '12px', fontWeight: 600, color: '#1e40af' }}>WABA vinculada à conta:</span>
-                                        <button
-                                            type="button"
-                                            onClick={() => setBusinessAccountId('875786408937731')}
-                                            style={{
-                                                background: businessAccountId === '875786408937731' ? '#2563eb' : '#dbeafe',
-                                                border: '1px solid #93c5fd',
-                                                color: businessAccountId === '875786408937731' ? '#fff' : '#1d4ed8',
-                                                padding: '3px 10px',
-                                                borderRadius: '4px',
-                                                fontSize: '12px',
-                                                fontWeight: 700,
-                                                cursor: 'pointer',
-                                                display: 'flex',
-                                                alignItems: 'center',
-                                                gap: '4px'
-                                            }}
-                                        >
-                                            {businessAccountId === '875786408937731' && <Check size={12} />}
-                                            875786408937731 (BM do Luiz)
-                                        </button>
+                                        {knownWabaIds.map(wId => (
+                                            <button
+                                                key={wId}
+                                                type="button"
+                                                onClick={() => setBusinessAccountId(wId)}
+                                                style={{
+                                                    background: businessAccountId === wId ? '#2563eb' : '#dbeafe',
+                                                    border: '1px solid #93c5fd',
+                                                    color: businessAccountId === wId ? '#fff' : '#1d4ed8',
+                                                    padding: '3px 10px',
+                                                    borderRadius: '4px',
+                                                    fontSize: '12px',
+                                                    fontWeight: 700,
+                                                    cursor: 'pointer',
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    gap: '4px'
+                                                }}
+                                            >
+                                                {businessAccountId === wId && <Check size={12} />}
+                                                {wId} {wId === '875786408937731' ? '(BM do Luiz)' : ''}
+                                            </button>
+                                        ))}
 
                                         <a
                                             href="https://portal.infobip.com/channels/numbers/whatsapp"
