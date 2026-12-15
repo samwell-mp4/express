@@ -3106,6 +3106,116 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  if (pathname === '/api/pro-links/bulk-delete' && req.method === 'POST') {
+    try {
+      const currentUser = optionalAuth(req);
+      const body = await parseJsonBody(req);
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const ids = rawIds.map(v => parseInt(String(v), 10)).filter(n => Number.isFinite(n) && n > 0);
+      if (ids.length === 0) return sendError('Nenhum ID válido informado.', 400);
+
+      if (!isPostgresConnected) {
+        return sendJson({ success: true, deletedCount: ids.length });
+      }
+
+      let delRes;
+      if (currentUser && currentUser.role !== 'ADMIN') {
+        delRes = await pgPool.query(
+          'DELETE FROM pro_rotators WHERE id = ANY($1::int[]) AND (user_id IS NULL OR user_id = $2) RETURNING id',
+          [ids, currentUser.id]
+        );
+      } else {
+        delRes = await pgPool.query('DELETE FROM pro_rotators WHERE id = ANY($1::int[]) RETURNING id', [ids]);
+      }
+
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'BULK_DELETE_ROTATORS', 'pro_rotators', { count: delRes.rowCount, ids }, clientIp);
+      return sendJson({ success: true, deletedCount: delRes.rowCount });
+    } catch (err) {
+      return sendError(err.message, 500);
+    }
+  }
+
+  if (pathname === '/api/pro-links/bulk-add-target' && req.method === 'POST') {
+    try {
+      const currentUser = optionalAuth(req);
+      const body = await parseJsonBody(req);
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const ids = rawIds.map(v => parseInt(String(v), 10)).filter(n => Number.isFinite(n) && n > 0);
+      const target = body.target && body.target.url ? { url: String(body.target.url).trim(), weight: Number(body.target.weight) || 1 } : null;
+      if (ids.length === 0 || !target) return sendError('IDs e URL de destino são obrigatórios.', 400);
+
+      if (!isPostgresConnected) {
+        return sendJson({ success: true, updatedCount: ids.length });
+      }
+
+      const selQuery = currentUser && currentUser.role !== 'ADMIN'
+        ? await pgPool.query('SELECT id, targets FROM pro_rotators WHERE id = ANY($1::int[]) AND (user_id IS NULL OR user_id = $2)', [ids, currentUser.id])
+        : await pgPool.query('SELECT id, targets FROM pro_rotators WHERE id = ANY($1::int[])', [ids]);
+
+      let updatedCount = 0;
+      for (const row of selQuery.rows) {
+        let currentTargets = [];
+        try {
+          currentTargets = Array.isArray(row.targets) ? row.targets : (typeof row.targets === 'string' ? JSON.parse(row.targets) : []);
+        } catch { currentTargets = []; }
+        currentTargets.push(target);
+        await pgPool.query(
+          'UPDATE pro_rotators SET targets = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2',
+          [JSON.stringify(currentTargets), row.id]
+        );
+        updatedCount++;
+      }
+
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'BULK_ADD_TARGET_ROTATORS', 'pro_rotators', { updatedCount, target }, clientIp);
+      return sendJson({ success: true, updatedCount });
+    } catch (err) {
+      return sendError(err.message, 500);
+    }
+  }
+
+  if (pathname === '/api/pro-links/bulk-reset-targets' && req.method === 'POST') {
+    try {
+      const currentUser = optionalAuth(req);
+      const body = await parseJsonBody(req);
+      const rawIds = Array.isArray(body.ids) ? body.ids : [];
+      const ids = rawIds.map(v => parseInt(String(v), 10)).filter(n => Number.isFinite(n) && n > 0);
+      const rawUrl = body.target?.url || body.url || '';
+      const cleanUrl = String(rawUrl).trim();
+      const weight = Number(body.target?.weight) || 1;
+      if (ids.length === 0 || !cleanUrl) return sendError('Selecione ao menos um encurtador e informe a URL de destino.', 400);
+
+      const newTargets = [{ url: cleanUrl, weight }];
+
+      if (!isPostgresConnected) {
+        return sendJson({ success: true, updatedCount: ids.length });
+      }
+
+      let upRes;
+      if (currentUser && currentUser.role !== 'ADMIN') {
+        upRes = await pgPool.query(
+          `UPDATE pro_rotators
+           SET targets = $1, original_url = $2, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ANY($3::int[]) AND (user_id IS NULL OR user_id = $4)
+           RETURNING *`,
+          [JSON.stringify(newTargets), cleanUrl, ids, currentUser.id]
+        );
+      } else {
+        upRes = await pgPool.query(
+          `UPDATE pro_rotators
+           SET targets = $1, original_url = $2, updated_at = CURRENT_TIMESTAMP
+           WHERE id = ANY($3::int[])
+           RETURNING *`,
+          [JSON.stringify(newTargets), cleanUrl, ids]
+        );
+      }
+
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'BULK_RESET_TARGETS_ROTATORS', 'pro_rotators', { updatedCount: upRes.rowCount, url: cleanUrl, ids }, clientIp);
+      return sendJson({ success: true, updatedCount: upRes.rowCount, rotators: upRes.rows });
+    } catch (err) {
+      return sendError(err.message, 500);
+    }
+  }
+
   if (pathname.startsWith('/api/pro-links/') && req.method === 'PUT') {
     const id = parseInt(pathname.replace('/api/pro-links/', ''), 10);
     if (!id) return sendError('ID inválido', 400);

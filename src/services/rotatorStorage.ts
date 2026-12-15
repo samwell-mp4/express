@@ -309,14 +309,14 @@ export const rotatorStorage = {
         const headers: Record<string, string> = { 'Content-Type': 'application/json' };
         if (token) headers['Authorization'] = `Bearer ${token}`;
 
-        try {
-            await fetch('/api/pro-links/bulk-reset-targets', {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ ids, target })
-            });
-        } catch (err) {
-            console.warn('[RotatorStorage] API bulk-reset failed, updating locally:', err);
+        const res = await fetch('/api/pro-links/bulk-reset-targets', {
+            method: 'POST',
+            headers,
+            body: JSON.stringify({ ids, target })
+        });
+        if (!res.ok) {
+            const errData = await res.json().catch(() => ({}));
+            throw new Error(errData.error || `Erro HTTP ${res.status}`);
         }
 
         const idsSet = new Set(ids.map(String));

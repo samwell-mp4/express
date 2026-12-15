@@ -47,6 +47,13 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
     const [bulkTargetWeight, setBulkTargetWeight] = useState(1);
     const [isBulkProcessing, setIsBulkProcessing] = useState(false);
 
+    // Bulk Replace Popup State (Dedicated "Trocar Link em Massa" modal)
+    const [showBulkReplacePopup, setShowBulkReplacePopup] = useState(false);
+    const [popupSelectedIds, setPopupSelectedIds] = useState<(number | string)[]>([]);
+    const [popupSearchTerm, setPopupSearchTerm] = useState('');
+    const [popupTargetUrl, setPopupTargetUrl] = useState('');
+    const [isPopupSubmitting, setIsPopupSubmitting] = useState(false);
+
     // Toast Feedback
     const [toastMessage, setToastMessage] = useState<string | null>(null);
 
@@ -366,6 +373,63 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
         }
     };
 
+    const openBulkReplacePopup = () => {
+        setPopupSelectedIds(rotators.map(r => r.id));
+        setPopupSearchTerm('');
+        setPopupTargetUrl('');
+        setShowBulkReplacePopup(true);
+    };
+
+    const popupFilteredRotators = rotators.filter(r => {
+        if (!popupSearchTerm.trim()) return true;
+        const term = popupSearchTerm.toLowerCase();
+        return (
+            r.title.toLowerCase().includes(term) ||
+            r.slug.toLowerCase().includes(term) ||
+            r.targets.some(t => t.url.toLowerCase().includes(term))
+        );
+    });
+
+    const togglePopupSelectAll = () => {
+        const visibleIds = popupFilteredRotators.map(r => r.id);
+        const allVisibleSelected = visibleIds.length > 0 && visibleIds.every(id => popupSelectedIds.includes(id));
+        if (allVisibleSelected) {
+            const visibleSet = new Set(visibleIds);
+            setPopupSelectedIds(prev => prev.filter(id => !visibleSet.has(id)));
+        } else {
+            setPopupSelectedIds(prev => Array.from(new Set([...prev, ...visibleIds])));
+        }
+    };
+
+    const togglePopupSelectOne = (id: number | string) => {
+        setPopupSelectedIds(prev =>
+            prev.includes(id) ? prev.filter(item => item !== id) : [...prev, id]
+        );
+    };
+
+    const handleBulkReplaceSubmit = async (e: React.FormEvent) => {
+        e.preventDefault();
+        if (popupSelectedIds.length === 0) return alert('Selecione ao menos um encurtador.');
+        if (!popupTargetUrl.trim()) return alert('Informe a nova URL de destino.');
+        setIsPopupSubmitting(true);
+        try {
+            const count = popupSelectedIds.length;
+            await rotatorStorage.bulkResetTargets(popupSelectedIds, {
+                url: ensureProtocol(popupTargetUrl),
+                weight: 1
+            });
+            setShowBulkReplacePopup(false);
+            setPopupTargetUrl('');
+            setPopupSelectedIds([]);
+            showToast(`Link substituído com sucesso em ${count} encurtador(es)!`);
+            await loadRotators();
+        } catch (err: any) {
+            alert(`Erro ao trocar links em massa: ${err.message}`);
+        } finally {
+            setIsPopupSubmitting(false);
+        }
+    };
+
     // Filter list
     const filteredRotators = rotators.filter(r => {
         const q = searchTerm.toLowerCase().trim();
@@ -455,7 +519,27 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
                     </div>
                 </div>
 
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                    <button
+                        type="button"
+                        onClick={openBulkReplacePopup}
+                        disabled={rotators.length === 0}
+                        className="btn-primary"
+                        style={{
+                            height: '34px',
+                            fontSize: '13px',
+                            padding: '0 14px',
+                            borderRadius: '6px',
+                            display: 'inline-flex',
+                            alignItems: 'center',
+                            gap: '6px',
+                            opacity: rotators.length === 0 ? 0.5 : 1,
+                            cursor: rotators.length === 0 ? 'not-allowed' : 'pointer'
+                        }}
+                    >
+                        <Layers size={14} />
+                        Trocar Link em Massa
+                    </button>
                     <button
                         className="btn-secondary"
                         onClick={loadRotators}
@@ -1559,6 +1643,301 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
                                 >
                                     {isBulkProcessing ? 'Resetando...' : 'Redefinir Destino'}
                                 </button>
+                            </div>
+                        </form>
+                    </div>
+                </div>
+            )}
+
+            {/* ========================================================= */}
+            {/* MODAL: TROCAR LINK EM MASSA (POPUP COM SELEÇÃO)           */}
+            {/* ========================================================= */}
+            {showBulkReplacePopup && (
+                <div style={{
+                    position: 'fixed',
+                    inset: 0,
+                    background: 'rgba(15, 23, 42, 0.55)',
+                    backdropFilter: 'blur(5px)',
+                    display: 'flex',
+                    alignItems: 'center',
+                    justifyContent: 'center',
+                    zIndex: 1200,
+                    padding: '20px'
+                }}>
+                    <div style={{
+                        width: '100%',
+                        maxWidth: '640px',
+                        maxHeight: '88vh',
+                        background: '#FFFFFF',
+                        borderRadius: '14px',
+                        border: '1px solid #E2E8F0',
+                        boxShadow: '0 25px 50px -12px rgba(0, 0, 0, 0.25)',
+                        display: 'flex',
+                        flexDirection: 'column',
+                        overflow: 'hidden'
+                    }}>
+                        {/* Header */}
+                        <div style={{
+                            padding: '18px 22px',
+                            background: 'linear-gradient(135deg, #F8FAFC 0%, #EEF2FF 100%)',
+                            borderBottom: '1px solid #E2E8F0',
+                            display: 'flex',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            gap: '12px'
+                        }}>
+                            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
+                                <div style={{
+                                    width: '38px',
+                                    height: '38px',
+                                    borderRadius: '10px',
+                                    background: 'var(--primary-color, #2563EB)',
+                                    color: '#FFFFFF',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    flexShrink: 0
+                                }}>
+                                    <Layers size={18} />
+                                </div>
+                                <div>
+                                    <h3 style={{ fontSize: '16px', fontWeight: 700, color: '#0F172A', margin: 0 }}>
+                                        Trocar Link em Massa
+                                    </h3>
+                                    <p style={{ fontSize: '12.5px', color: '#475569', margin: '2px 0 0 0' }}>
+                                        Selecione os encurtadores abaixo e defina 1 único link de destino para todos eles.
+                                    </p>
+                                </div>
+                            </div>
+                            <button
+                                type="button"
+                                onClick={() => setShowBulkReplacePopup(false)}
+                                style={{
+                                    background: '#FFFFFF',
+                                    border: '1px solid #E2E8F0',
+                                    borderRadius: '8px',
+                                    width: '32px',
+                                    height: '32px',
+                                    display: 'flex',
+                                    alignItems: 'center',
+                                    justifyContent: 'center',
+                                    cursor: 'pointer',
+                                    color: '#64748B'
+                                }}
+                            >
+                                <X size={16} />
+                            </button>
+                        </div>
+
+                        <form onSubmit={handleBulkReplaceSubmit} style={{ display: 'flex', flexDirection: 'column', flex: 1, minHeight: 0 }}>
+                            {/* Nova URL única */}
+                            <div style={{ padding: '16px 22px 12px 22px', borderBottom: '1px solid #F1F5F9' }}>
+                                <label style={{ fontSize: '12.5px', fontWeight: 600, color: '#1E293B', display: 'block', marginBottom: '6px' }}>
+                                    Novo Link Único de Destino *
+                                </label>
+                                <div style={{ position: 'relative', display: 'flex', alignItems: 'center' }}>
+                                    <Globe size={15} color="#64748B" style={{ position: 'absolute', left: '12px', pointerEvents: 'none' }} />
+                                    <input
+                                        type="text"
+                                        className="form-input"
+                                        placeholder="https://wa.me/5511999999999 ou https://seusite.com.br"
+                                        required
+                                        value={popupTargetUrl}
+                                        onChange={e => setPopupTargetUrl(e.target.value)}
+                                        style={{
+                                            width: '100%',
+                                            height: '40px',
+                                            paddingLeft: '36px',
+                                            paddingRight: '12px',
+                                            borderRadius: '8px',
+                                            fontSize: '13.5px',
+                                            border: '1px solid #CBD5E1'
+                                        }}
+                                    />
+                                </div>
+                            </div>
+
+                            {/* Barra de busca e Selecionar Todos */}
+                            <div style={{
+                                padding: '12px 22px',
+                                background: '#F8FAFC',
+                                borderBottom: '1px solid #E2E8F0',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '10px',
+                                flexWrap: 'wrap'
+                            }}>
+                                <div style={{ position: 'relative', flex: 1, minWidth: '200px' }}>
+                                    <Search size={14} color="#64748B" style={{ position: 'absolute', left: '10px', top: '50%', transform: 'translateY(-50%)' }} />
+                                    <input
+                                        type="text"
+                                        placeholder="Filtrar encurtadores por nome, slug ou URL..."
+                                        value={popupSearchTerm}
+                                        onChange={e => setPopupSearchTerm(e.target.value)}
+                                        style={{
+                                            width: '100%',
+                                            height: '34px',
+                                            paddingLeft: '30px',
+                                            paddingRight: '10px',
+                                            borderRadius: '7px',
+                                            border: '1px solid #CBD5E1',
+                                            fontSize: '12.5px',
+                                            background: '#FFFFFF'
+                                        }}
+                                    />
+                                </div>
+                                <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                                    <span style={{
+                                        fontSize: '12px',
+                                        fontWeight: 600,
+                                        color: '#1D4ED8',
+                                        background: '#DBEAFE',
+                                        padding: '4px 10px',
+                                        borderRadius: '999px'
+                                    }}>
+                                        {popupSelectedIds.length} de {rotators.length} selecionado(s)
+                                    </span>
+                                    <button
+                                        type="button"
+                                        onClick={togglePopupSelectAll}
+                                        className="btn-secondary"
+                                        style={{ height: '32px', fontSize: '12px', padding: '0 10px', borderRadius: '7px' }}
+                                    >
+                                        {popupFilteredRotators.length > 0 && popupFilteredRotators.every(r => popupSelectedIds.includes(r.id))
+                                            ? 'Desmarcar Todos'
+                                            : 'Selecionar Todos'}
+                                    </button>
+                                </div>
+                            </div>
+
+                            {/* Lista de Encurtadores com Checkboxes */}
+                            <div style={{
+                                flex: 1,
+                                overflowY: 'auto',
+                                padding: '12px 22px',
+                                display: 'flex',
+                                flexDirection: 'column',
+                                gap: '8px',
+                                maxHeight: '340px'
+                            }}>
+                                {popupFilteredRotators.length === 0 ? (
+                                    <div style={{ textAlign: 'center', padding: '28px 12px', color: '#64748B', fontSize: '13px' }}>
+                                        Nenhum encurtador encontrado para "{popupSearchTerm}".
+                                    </div>
+                                ) : (
+                                    popupFilteredRotators.map(r => {
+                                        const isChecked = popupSelectedIds.includes(r.id);
+                                        const firstUrl = r.targets?.[0]?.url || r.original_url || 'Sem destino';
+                                        const extraCount = (r.targets?.length || 0) > 1 ? r.targets.length - 1 : 0;
+                                        return (
+                                            <label
+                                                key={r.id}
+                                                onClick={() => togglePopupSelectOne(r.id)}
+                                                style={{
+                                                    display: 'flex',
+                                                    alignItems: 'center',
+                                                    gap: '12px',
+                                                    padding: '10px 12px',
+                                                    borderRadius: '9px',
+                                                    border: isChecked ? '1.5px solid #3B82F6' : '1px solid #E2E8F0',
+                                                    background: isChecked ? '#EFF6FF' : '#FFFFFF',
+                                                    cursor: 'pointer',
+                                                    transition: 'all 0.15s ease'
+                                                }}
+                                            >
+                                                <input
+                                                    type="checkbox"
+                                                    checked={isChecked}
+                                                    onChange={() => {}}
+                                                    style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#2563EB', flexShrink: 0 }}
+                                                />
+                                                <div style={{ flex: 1, minWidth: 0 }}>
+                                                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px', flexWrap: 'wrap' }}>
+                                                        <span style={{ fontSize: '13.5px', fontWeight: 600, color: '#0F172A' }}>
+                                                            {r.title}
+                                                        </span>
+                                                        <span style={{
+                                                            fontSize: '11.5px',
+                                                            fontWeight: 600,
+                                                            color: '#0369A1',
+                                                            background: '#E0F2FE',
+                                                            padding: '1px 7px',
+                                                            borderRadius: '5px'
+                                                        }}>
+                                                            /r/{r.slug}
+                                                        </span>
+                                                        {extraCount > 0 && (
+                                                            <span style={{
+                                                                fontSize: '11px',
+                                                                fontWeight: 600,
+                                                                color: '#B45309',
+                                                                background: '#FEF3C7',
+                                                                padding: '1px 6px',
+                                                                borderRadius: '5px'
+                                                            }}>
+                                                                +{extraCount} destino(s)
+                                                            </span>
+                                                        )}
+                                                    </div>
+                                                    <div style={{
+                                                        fontSize: '12px',
+                                                        color: '#64748B',
+                                                        marginTop: '2px',
+                                                        whiteSpace: 'nowrap',
+                                                        overflow: 'hidden',
+                                                        textOverflow: 'ellipsis'
+                                                    }}>
+                                                        Atual: {firstUrl}
+                                                    </div>
+                                                </div>
+                                            </label>
+                                        );
+                                    })
+                                )}
+                            </div>
+
+                            {/* Footer */}
+                            <div style={{
+                                padding: '14px 22px',
+                                background: '#F8FAFC',
+                                borderTop: '1px solid #E2E8F0',
+                                display: 'flex',
+                                alignItems: 'center',
+                                justifyContent: 'space-between',
+                                gap: '10px'
+                            }}>
+                                <span style={{ fontSize: '12px', color: '#64748B' }}>
+                                    Substitui todos os destinos dos selecionados pelo link acima.
+                                </span>
+                                <div style={{ display: 'flex', gap: '8px' }}>
+                                    <button
+                                        type="button"
+                                        onClick={() => setShowBulkReplacePopup(false)}
+                                        className="btn-secondary"
+                                        style={{ height: '36px', fontSize: '13px', padding: '0 14px', borderRadius: '8px' }}
+                                    >
+                                        Cancelar
+                                    </button>
+                                    <button
+                                        type="submit"
+                                        disabled={isPopupSubmitting || popupSelectedIds.length === 0}
+                                        className="btn-primary"
+                                        style={{
+                                            height: '36px',
+                                            fontSize: '13px',
+                                            padding: '0 16px',
+                                            borderRadius: '8px',
+                                            fontWeight: 600,
+                                            opacity: (isPopupSubmitting || popupSelectedIds.length === 0) ? 0.6 : 1,
+                                            cursor: (isPopupSubmitting || popupSelectedIds.length === 0) ? 'not-allowed' : 'pointer'
+                                        }}
+                                    >
+                                        {isPopupSubmitting
+                                            ? 'Aplicando...'
+                                            : `Aplicar em ${popupSelectedIds.length} Encurtador(es)`}
+                                    </button>
+                                </div>
                             </div>
                         </form>
                     </div>
