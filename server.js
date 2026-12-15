@@ -1513,48 +1513,57 @@ async function stripMediaAndDeleteInfobipTemplate(item) {
     }
   }
 
-  // Aguarda a análise rápida da Meta/Infobip concluir após o PATCH (remoção de mídia) antes de excluir
+  // Verifica rapidamente após o PATCH: se já saiu de análise e sem mídia, exclui na hora;
+  // se entrou em PENDING (1-5 min até virar Ativo - Qualidade baixa), delega para o worker de 45s excluir automaticamente
   if (mediaStripped && resolvedSender && resolvedSender.length >= 8) {
-    await new Promise(r => setTimeout(r, 2500));
-    let stillHasMedia = false;
-    const maxReviewPolls = 20; // até ~60s aguardando análise rápida
+    await new Promise(r => setTimeout(r, 3000));
+    let stillHasMedia = true;
+    let inQuickReview = true;
+    let remoteStatus = 'PENDING';
 
-    for (let poll = 0; poll < maxReviewPolls; poll++) {
-      try {
-        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${resolvedSender}/templates`, INFOBIP_API_KEY);
-        if (resList && Array.isArray(resList.templates)) {
-          const remote = resList.templates.find(
-            t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
-          );
-          if (!remote) {
-            return { ok: true, name: templateName || templateId, id: templateId, sender: resolvedSender, mediaStripped };
-          }
-          if (remote.id) templateId = String(remote.id);
-
-          const remoteHeaderFmt = String(remote.structure?.header?.format || '').toUpperCase();
-          stillHasMedia = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(remoteHeaderFmt) || remote.structure?.type === 'MEDIA';
-          const remoteStatus = String(remote.status || '').toUpperCase();
-          const inQuickReview = ['PENDING', 'IN_APPEAL', 'UNDER_REVIEW'].includes(remoteStatus);
-
-          if (!stillHasMedia && !inQuickReview) {
-            break;
-          }
+    try {
+      const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${resolvedSender}/templates`, INFOBIP_API_KEY);
+      if (resList && Array.isArray(resList.templates)) {
+        const remote = resList.templates.find(
+          t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
+        );
+        if (!remote) {
+          return { ok: true, name: templateName || templateId, id: templateId, sender: resolvedSender, mediaStripped };
         }
-      } catch {}
+        if (remote.id) templateId = String(remote.id);
 
-      if (poll < maxReviewPolls - 1) {
-        await new Promise(r => setTimeout(r, 3000));
+        const remoteHeaderFmt = String(remote.structure?.header?.format || '').toUpperCase();
+        stillHasMedia = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(remoteHeaderFmt) || remote.structure?.type === 'MEDIA';
+        remoteStatus = String(remote.status || '').toUpperCase();
+        inQuickReview = ['PENDING', 'IN_APPEAL', 'UNDER_REVIEW'].includes(remoteStatus);
       }
-    }
+    } catch {}
 
-    if (stillHasMedia) {
+    if (stillHasMedia || inQuickReview) {
+      if (isPostgresConnected && (templateName || templateId)) {
+        await pgPool.query(
+          `INSERT INTO template_lifecycle_jobs
+            (template_name, template_id, sender, auto_delete_at, watch_paused, status, reason, last_infobip_status, created_by, error_message)
+           VALUES ($1, $2, $3, NULL, TRUE, 'ACTIVE', 'PENDING_DELETE_AFTER_MEDIA_STRIP', $4, 'MediaStripper', NULL)
+           ON CONFLICT (template_name, sender)
+           DO UPDATE SET
+             template_id = COALESCE(NULLIF(EXCLUDED.template_id, ''), template_lifecycle_jobs.template_id),
+             status = 'ACTIVE',
+             reason = 'PENDING_DELETE_AFTER_MEDIA_STRIP',
+             last_infobip_status = $4,
+             completed_at = NULL,
+             error_message = NULL`,
+          [templateName || templateId, String(templateId || ''), resolvedSender, remoteStatus]
+        ).catch(() => {});
+      }
+      console.log(`[Lifecycle] Mídia removida de "${templateName}". Status atual: ${remoteStatus}. Agendado para exclusão automática após análise (1-5 min).`);
       return {
-        ok: false,
+        ok: true,
+        pendingReview: true,
+        mediaStripped: true,
         name: templateName || templateId,
         id: templateId,
-        sender: resolvedSender,
-        mediaStripped,
-        error: 'A mídia ainda consta no template após a edição. Aguarde a conclusão da análise rápida e tente novamente.'
+        sender: resolvedSender
       };
     }
   }
@@ -1686,8 +1695,66 @@ async function processTemplateLifecycleJobs() {
       const remote = remoteTemplatesByName.get(job.template_name);
       const remoteStatus = String(remote?.status || '').toUpperCase();
       const remoteCategory = String(remote?.category || '').toUpperCase();
+      const remoteHeaderFmt = String(remote?.structure?.header?.format || '').toUpperCase();
+      const remoteHasMedia = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(remoteHeaderFmt) || remote?.structure?.type === 'MEDIA';
+      const inQuickReview = ['PENDING', 'IN_APPEAL', 'UNDER_REVIEW'].includes(remoteStatus);
       const isPausedStatus = remoteStatus.includes('PAUSED'); // FIRST_PAUSED, SECOND_PAUSED, PAUSED
       const isDueAutoDelete = job.auto_delete_at && new Date(job.auto_delete_at).getTime() <= nowMs;
+
+      // Caso 1: Template teve a mídia removida via PATCH e estava aguardando sair de PENDING (1-5 min) para Ativo/Aprovado/Qualidade Baixa
+      if (job.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP') {
+        if (!remote) {
+          await pgPool.query(
+            `UPDATE template_lifecycle_jobs
+             SET status = 'COMPLETED', reason = 'AUTO_DELETED_AFTER_MEDIA_STRIP', last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP
+             WHERE id = $1`,
+            [job.id]
+          );
+          clearMetaTemplatesCache();
+          continue;
+        }
+
+        if (!inQuickReview && !remoteHasMedia) {
+          console.log(`[Lifecycle Worker] Template "${job.template_name}" saiu de análise (${remoteStatus}) sem mídia. Excluindo na Infobip...`);
+          const delRes = await deleteInfobipTemplate({
+            id: remote.id || job.template_id,
+            name: job.template_name,
+            sender: remote._sender || job.sender
+          });
+
+          if (delRes.ok) {
+            await pgPool.query(
+              `UPDATE template_lifecycle_jobs
+               SET status = 'COMPLETED', reason = 'AUTO_DELETED_AFTER_MEDIA_STRIP', last_infobip_category = COALESCE(NULLIF($1, ''), last_infobip_category), last_infobip_status = $2, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP, error_message = NULL
+               WHERE id = $3`,
+              [remoteCategory, remoteStatus, job.id]
+            );
+            clearMetaTemplatesCache();
+            await recordAuditLog(null, 'LifecycleWorker', 'AUTO_DELETED_AFTER_MEDIA_STRIP', 'meta_templates', {
+              templateName: job.template_name,
+              sender: remote._sender || job.sender,
+              finalStatus: remoteStatus
+            }, '127.0.0.1');
+          } else {
+            await pgPool.query(
+              `UPDATE template_lifecycle_jobs
+               SET last_infobip_status = $1, last_checked_at = CURRENT_TIMESTAMP, error_message = $2
+               WHERE id = $3`,
+              [remoteStatus, delRes.error, job.id]
+            );
+          }
+        } else {
+          await pgPool.query(
+            `UPDATE template_lifecycle_jobs
+             SET last_infobip_status = COALESCE(NULLIF($1, ''), last_infobip_status),
+                 template_id = COALESCE(NULLIF($2, ''), template_id),
+                 last_checked_at = CURRENT_TIMESTAMP
+             WHERE id = $3`,
+            [remoteStatus, String(remote?.id || ''), job.id]
+          );
+        }
+        continue;
+      }
 
       if ((job.watch_paused && isPausedStatus) || isDueAutoDelete) {
         const completionReason = isPausedStatus
@@ -1705,6 +1772,11 @@ async function processTemplateLifecycleJobs() {
           category: remote?.category,
           structure: remote?.structure
         });
+
+        if (result.ok && result.pendingReview) {
+          // Mídia removida; agora aguarda próximo ciclo (1-5 min) até sair de PENDING
+          continue;
+        }
 
         if (result.ok) {
           await pgPool.query(
@@ -4241,7 +4313,16 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
     }
 
     job.processed += 1;
-    if (r.ok) {
+    if (r.ok && r.pendingReview) {
+      job.deletedCount += 1;
+      job.logs.unshift({
+        name: tName,
+        ok: true,
+        mediaStripped: true,
+        message: 'Mídia removida! Aguardando análise da Meta (1-5 min) para excluir automaticamente.',
+        time: new Date().toLocaleTimeString('pt-BR')
+      });
+    } else if (r.ok) {
       job.deletedCount += 1;
       if (r.name) job.deletedNames.push(r.name);
       job.logs.unshift({
@@ -4371,7 +4452,7 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
         for (const r of results) {
           if (r.ok) {
             deleted.push(r);
-            if (isPostgresConnected && r.name) {
+            if (!r.pendingReview && isPostgresConnected && r.name) {
               await pgPool.query(
                 `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, last_infobip_status, completed_at, created_by)
                  VALUES ($1, $2, $3, 'COMPLETED', $4, 'PAUSED', CURRENT_TIMESTAMP, $5)
@@ -4426,7 +4507,7 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
       const result = isItemPaused
         ? await stripMediaAndDeleteInfobipTemplate(item)
         : await deleteInfobipTemplate(item);
-      if (result.ok && isPostgresConnected && result.name) {
+      if (result.ok && !result.pendingReview && isPostgresConnected && result.name) {
         await pgPool.query(
           `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, completed_at, created_by)
            VALUES ($1, $2, $3, 'COMPLETED', 'MANUAL_DELETE', CURRENT_TIMESTAMP, $4)
@@ -4470,7 +4551,7 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
         for (const r of results) {
           if (r.ok) {
             deleted.push(r);
-            if (isPostgresConnected && r.name) {
+            if (!r.pendingReview && isPostgresConnected && r.name) {
               await pgPool.query(
                 `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, completed_at, created_by)
                  VALUES ($1, $2, $3, 'COMPLETED', 'MANUAL_BULK_DELETE', CURRENT_TIMESTAMP, $4)

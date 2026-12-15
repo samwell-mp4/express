@@ -2321,6 +2321,23 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                                                         {t.status === 'REJECTED' ? 'Rejeitado' : t.status}
                                                     </span>
                                                 )}
+                                                {lifeJob?.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' && (
+                                                    <div style={{
+                                                        marginTop: '4px',
+                                                        display: 'inline-flex',
+                                                        alignItems: 'center',
+                                                        gap: '4px',
+                                                        fontSize: '10.5px',
+                                                        fontWeight: 700,
+                                                        color: '#92400e',
+                                                        background: '#fef3c7',
+                                                        border: '1px solid #fcd34d',
+                                                        padding: '1px 6px',
+                                                        borderRadius: '4px'
+                                                    }}>
+                                                        ⏳ Mídia removida • Exclui após análise (1-5 min)
+                                                    </div>
+                                                )}
                                                 {isRowMarketing && (
                                                     <div style={{
                                                         marginTop: '4px',
