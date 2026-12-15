@@ -1349,13 +1349,10 @@ async function findInfobipTemplateOwner(templateName, templateId, rawSender) {
 
 async function tryDeleteOnSender(sender, templateId, templateName) {
   const targets = [];
-  if (templateId && /^\d+$/.test(String(templateId))) {
-    targets.push(`/whatsapp/2/senders/${sender}/templates/${encodeURIComponent(templateId)}`);
-  }
   if (templateName) {
     targets.push(`/whatsapp/2/senders/${sender}/templates/${encodeURIComponent(templateName)}`);
   }
-  if (templateId && !/^\d+$/.test(String(templateId)) && templateId !== templateName) {
+  if (templateId && String(templateId) !== String(templateName)) {
     targets.push(`/whatsapp/2/senders/${sender}/templates/${encodeURIComponent(templateId)}`);
   }
 
@@ -1366,7 +1363,7 @@ async function tryDeleteOnSender(sender, templateId, templateName) {
       if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
         return { ok: true, sender, pathUrl };
       }
-      lastErr = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+      lastErr = resDel?.requestError?.serviceException?.text || resDel?.message || resDel?.raw || `HTTP ${resDel.statusCode}`;
     } catch (e) {
       lastErr = e.message;
     }
@@ -1421,9 +1418,12 @@ async function deleteInfobipTemplate(item) {
       if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
         return { ok: true, name: templateName || templateId, id: templateId };
       }
-      lastError = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+      const fallbackErr = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
+      if (!lastError || !String(fallbackErr).includes('Requested URL not found')) {
+        lastError = fallbackErr;
+      }
     } catch (e) {
-      lastError = e.message;
+      if (!lastError) lastError = e.message;
     }
   }
 
@@ -1461,7 +1461,17 @@ async function stripMediaAndDeleteInfobipTemplate(item) {
   const hasMediaHeader = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(headerFmt) || structure?.type === 'MEDIA';
   let mediaStripped = false;
 
-  if (hasMediaHeader && resolvedSender && templateId) {
+  if (hasMediaHeader) {
+    if (!resolvedSender || resolvedSender.length < 8 || !templateId) {
+      return {
+        ok: false,
+        name: templateName || templateId,
+        id: templateId,
+        mediaStripped: false,
+        error: 'Remetente ou ID do template não localizado para remover a mídia antes da exclusão.'
+      };
+    }
+
     const cleanStructure = {};
     if (structure?.body) cleanStructure.body = structure.body;
     if (structure?.footer) cleanStructure.footer = structure.footer;
@@ -1477,22 +1487,117 @@ async function stripMediaAndDeleteInfobipTemplate(item) {
       );
       if (!patchRes.statusCode || (patchRes.statusCode >= 200 && patchRes.statusCode < 300)) {
         mediaStripped = true;
-        await new Promise(r => setTimeout(r, 800));
+        if (patchRes?.id) {
+          templateId = String(patchRes.id);
+        }
       } else {
-        console.warn(`[Lifecycle] PATCH para remover mídia de "${templateName}" retornou HTTP ${patchRes.statusCode}:`, patchRes);
+        const patchErr = patchRes?.requestError?.serviceException?.text || patchRes?.message || patchRes?.raw || `HTTP ${patchRes.statusCode}`;
+        console.warn(`[Lifecycle] PATCH para remover mídia de "${templateName}" retornou HTTP ${patchRes.statusCode}:`, patchErr);
+        return {
+          ok: false,
+          name: templateName || templateId,
+          id: templateId,
+          mediaStripped: false,
+          error: `Falha ao remover mídia antes da exclusão: ${patchErr}`
+        };
       }
     } catch (patchErr) {
       console.warn(`[Lifecycle] Erro ao remover mídia de "${templateName}":`, patchErr.message);
+      return {
+        ok: false,
+        name: templateName || templateId,
+        id: templateId,
+        mediaStripped: false,
+        error: `Erro ao remover mídia antes da exclusão: ${patchErr.message}`
+      };
     }
   }
 
-  const delRes = await deleteInfobipTemplate({
-    id: templateId,
-    name: templateName,
-    sender: resolvedSender || rawSender
-  });
+  // Aguarda a análise rápida da Meta/Infobip concluir após o PATCH (remoção de mídia) antes de excluir
+  if (mediaStripped && resolvedSender && resolvedSender.length >= 8) {
+    await new Promise(r => setTimeout(r, 2500));
+    let stillHasMedia = false;
+    const maxReviewPolls = 20; // até ~60s aguardando análise rápida
 
-  return { ...delRes, mediaStripped, sender: delRes.sender || resolvedSender || rawSender };
+    for (let poll = 0; poll < maxReviewPolls; poll++) {
+      try {
+        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${resolvedSender}/templates`, INFOBIP_API_KEY);
+        if (resList && Array.isArray(resList.templates)) {
+          const remote = resList.templates.find(
+            t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
+          );
+          if (!remote) {
+            return { ok: true, name: templateName || templateId, id: templateId, sender: resolvedSender, mediaStripped };
+          }
+          if (remote.id) templateId = String(remote.id);
+
+          const remoteHeaderFmt = String(remote.structure?.header?.format || '').toUpperCase();
+          stillHasMedia = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(remoteHeaderFmt) || remote.structure?.type === 'MEDIA';
+          const remoteStatus = String(remote.status || '').toUpperCase();
+          const inQuickReview = ['PENDING', 'IN_APPEAL', 'UNDER_REVIEW'].includes(remoteStatus);
+
+          if (!stillHasMedia && !inQuickReview) {
+            break;
+          }
+        }
+      } catch {}
+
+      if (poll < maxReviewPolls - 1) {
+        await new Promise(r => setTimeout(r, 3000));
+      }
+    }
+
+    if (stillHasMedia) {
+      return {
+        ok: false,
+        name: templateName || templateId,
+        id: templateId,
+        sender: resolvedSender,
+        mediaStripped,
+        error: 'A mídia ainda consta no template após a edição. Aguarde a conclusão da análise rápida e tente novamente.'
+      };
+    }
+  }
+
+  const retryDelays = mediaStripped ? [2500, 4000, 5000] : [2000];
+  let delRes = null;
+
+  for (let attempt = 0; attempt <= retryDelays.length; attempt++) {
+    delRes = await deleteInfobipTemplate({
+      id: templateId,
+      name: templateName,
+      sender: resolvedSender || rawSender
+    });
+    if (delRes.ok) {
+      break;
+    }
+
+    // Verifica na Infobip se o template já foi removido ou se mudou de ID após o PATCH
+    if (resolvedSender && resolvedSender.length >= 8) {
+      try {
+        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${resolvedSender}/templates`, INFOBIP_API_KEY);
+        if (resList && Array.isArray(resList.templates)) {
+          const stillExists = resList.templates.find(
+            t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
+          );
+          if (!stillExists) {
+            delRes = { ok: true, name: templateName || templateId, id: templateId, sender: resolvedSender };
+            break;
+          }
+          if (stillExists.id) {
+            templateId = String(stillExists.id);
+          }
+        }
+      } catch {}
+    }
+
+    if (attempt < retryDelays.length) {
+      console.warn(`[Lifecycle] DELETE de "${templateName}" falhou na tentativa ${attempt + 1} (${delRes.error}). Tentando novamente em ${retryDelays[attempt]}ms...`);
+      await new Promise(r => setTimeout(r, retryDelays[attempt]));
+    }
+  }
+
+  return { ...delRes, mediaStripped, sender: delRes?.sender || resolvedSender || rawSender };
 }
 
 let isLifecycleWorkerRunning = false;
@@ -4018,7 +4123,8 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
     await saveDeleteJobSnapshot(job);
 
     let r;
-    if (mode === 'clean_paused') {
+    const isItemPaused = String(item?.status || '').toUpperCase().includes('PAUSED');
+    if (mode === 'clean_paused' || isItemPaused) {
       r = await stripMediaAndDeleteInfobipTemplate(item);
     } else {
       r = await deleteInfobipTemplate(item);
@@ -4200,10 +4306,16 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
       const item = {
         id: body.id || urlObj.searchParams.get('id') || '',
         name: body.name || body.templateName || urlObj.searchParams.get('name') || '',
-        sender: body.sender || body._sender || urlObj.searchParams.get('sender') || ''
+        sender: body.sender || body._sender || urlObj.searchParams.get('sender') || '',
+        status: body.status || urlObj.searchParams.get('status') || '',
+        category: body.category,
+        structure: body.structure
       };
 
-      const result = await deleteInfobipTemplate(item);
+      const isItemPaused = String(item.status || '').toUpperCase().includes('PAUSED');
+      const result = isItemPaused
+        ? await stripMediaAndDeleteInfobipTemplate(item)
+        : await deleteInfobipTemplate(item);
       if (result.ok && isPostgresConnected && result.name) {
         await pgPool.query(
           `INSERT INTO template_lifecycle_jobs (template_name, template_id, sender, status, reason, completed_at, created_by)
@@ -4241,7 +4353,10 @@ async function runDeleteJobInBackground(jobId, items, mode, operatorName, client
 
       for (let i = 0; i < items.length; i += BATCH_SIZE) {
         const batch = items.slice(i, i + BATCH_SIZE);
-        const results = await Promise.all(batch.map(item => deleteInfobipTemplate(item)));
+        const results = await Promise.all(batch.map(item => {
+          const isItemPaused = String(item?.status || '').toUpperCase().includes('PAUSED');
+          return isItemPaused ? stripMediaAndDeleteInfobipTemplate(item) : deleteInfobipTemplate(item);
+        }));
         for (const r of results) {
           if (r.ok) {
             deleted.push(r);

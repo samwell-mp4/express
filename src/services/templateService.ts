@@ -636,7 +636,10 @@ export const templateService = {
             body: JSON.stringify({
                 id: template.id,
                 name: template.name,
-                sender: template._sender || ''
+                sender: template._sender || '',
+                status: template.status,
+                category: template.category,
+                structure: template.structure
             })
         });
 
@@ -675,7 +678,10 @@ export const templateService = {
                 items: templates.map(t => ({
                     id: t.id,
                     name: t.name,
-                    sender: t._sender || ''
+                    sender: t._sender || '',
+                    status: t.status,
+                    category: t.category,
+                    structure: t.structure
                 }))
             })
         });
@@ -795,6 +801,7 @@ export const templateService = {
                     id: t.id,
                     name: t.name,
                     sender: t._sender || '',
+                    status: t.status,
                     category: t.category,
                     structure: t.structure
                 }))
@@ -847,6 +854,7 @@ export const templateService = {
                     id: t.id,
                     name: t.name,
                     sender: t._sender || '',
+                    status: t.status,
                     category: t.category,
                     structure: t.structure
                 }))
