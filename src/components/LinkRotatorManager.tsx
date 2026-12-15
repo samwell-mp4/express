@@ -52,6 +52,7 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
     const [popupSelectedIds, setPopupSelectedIds] = useState<(number | string)[]>([]);
     const [popupSearchTerm, setPopupSearchTerm] = useState('');
     const [popupTargetUrl, setPopupTargetUrl] = useState('');
+    const [popupResetPrevious, setPopupResetPrevious] = useState(true);
     const [isPopupSubmitting, setIsPopupSubmitting] = useState(false);
 
     // Toast Feedback
@@ -377,6 +378,7 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
         setPopupSelectedIds(rotators.map(r => r.id));
         setPopupSearchTerm('');
         setPopupTargetUrl('');
+        setPopupResetPrevious(true);
         setShowBulkReplacePopup(true);
     };
 
@@ -414,14 +416,23 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
         setIsPopupSubmitting(true);
         try {
             const count = popupSelectedIds.length;
-            await rotatorStorage.bulkResetTargets(popupSelectedIds, {
+            const targetObj = {
                 url: ensureProtocol(popupTargetUrl),
                 weight: 1
-            });
+            };
+            if (popupResetPrevious) {
+                await rotatorStorage.bulkResetTargets(popupSelectedIds, targetObj);
+            } else {
+                await rotatorStorage.bulkAddTarget(popupSelectedIds, targetObj);
+            }
             setShowBulkReplacePopup(false);
             setPopupTargetUrl('');
             setPopupSelectedIds([]);
-            showToast(`Link substituído com sucesso em ${count} encurtador(es)!`);
+            showToast(
+                popupResetPrevious
+                    ? `Links zerados e substituídos por 1 único destino em ${count} encurtador(es)!`
+                    : `Novo link adicionado em ${count} encurtador(es)!`
+            );
             await loadRotators();
         } catch (err: any) {
             alert(`Erro ao trocar links em massa: ${err.message}`);
@@ -1755,6 +1766,37 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
                                         }}
                                     />
                                 </div>
+
+                                <label
+                                    style={{
+                                        marginTop: '10px',
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        gap: '10px',
+                                        padding: '9px 12px',
+                                        borderRadius: '8px',
+                                        border: popupResetPrevious ? '1px solid #93C5FD' : '1px solid #E2E8F0',
+                                        background: popupResetPrevious ? '#EFF6FF' : '#F8FAFC',
+                                        cursor: 'pointer'
+                                    }}
+                                >
+                                    <input
+                                        type="checkbox"
+                                        checked={popupResetPrevious}
+                                        onChange={e => setPopupResetPrevious(e.target.checked)}
+                                        style={{ width: '16px', height: '16px', cursor: 'pointer', accentColor: '#2563EB', flexShrink: 0 }}
+                                    />
+                                    <div style={{ display: 'flex', flexDirection: 'column', gap: '1px' }}>
+                                        <span style={{ fontSize: '12.5px', fontWeight: 600, color: '#0F172A' }}>
+                                            Zerar links anteriores (deixar apenas 1 link com peso 1)
+                                        </span>
+                                        <span style={{ fontSize: '11.5px', color: '#475569' }}>
+                                            {popupResetPrevious
+                                                ? 'Remove todos os destinos/pesos antigos e deixa somente a URL acima.'
+                                                : 'Mantém os links atuais e adiciona a URL acima como mais um destino.'}
+                                        </span>
+                                    </div>
+                                </label>
                             </div>
 
                             {/* Barra de busca e Selecionar Todos */}
@@ -1908,7 +1950,9 @@ export const LinkRotatorManager: React.FC<LinkRotatorManagerProps> = ({ isEmbedd
                                 gap: '10px'
                             }}>
                                 <span style={{ fontSize: '12px', color: '#64748B' }}>
-                                    Substitui todos os destinos dos selecionados pelo link acima.
+                                    {popupResetPrevious
+                                        ? 'Zera todos os destinos antigos e aplica apenas o link acima.'
+                                        : 'Adiciona o link acima mantendo os destinos existentes.'}
                                 </span>
                                 <div style={{ display: 'flex', gap: '8px' }}>
                                     <button
