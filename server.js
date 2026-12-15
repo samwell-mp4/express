@@ -780,10 +780,10 @@ function patchJson(host, reqPath, key, bodyData) {
       resp.on('end', () => {
         try {
           const parsed = data ? JSON.parse(data) : {};
-          if (typeof parsed === 'object' && parsed !== null) {
-            parsed.statusCode = resp.statusCode;
-          }
-          resolve(parsed);
+          const resObj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+            ? { ...parsed, statusCode: resp.statusCode }
+            : { data: parsed, statusCode: resp.statusCode };
+          resolve(resObj);
         } catch {
           resolve({ raw: data, statusCode: resp.statusCode });
         }
@@ -818,10 +818,10 @@ function deleteJson(host, reqPath, key) {
       resp.on('end', () => {
         try {
           const parsed = data ? JSON.parse(data) : {};
-          if (typeof parsed === 'object' && parsed !== null) {
-            parsed.statusCode = resp.statusCode;
-          }
-          resolve(parsed);
+          const resObj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+            ? { ...parsed, statusCode: resp.statusCode }
+            : { data: parsed, statusCode: resp.statusCode };
+          resolve(resObj);
         } catch {
           resolve({ raw: data, statusCode: resp.statusCode });
         }
@@ -1262,10 +1262,10 @@ function clearMetaTemplatesCache() {
   }
 }
 
-async function getAllKnownInfobipSenders() {
-  const cacheKey = 'infobip_all_known_senders_v2';
+async function getAllKnownInfobipSenders(forceRefresh = false) {
+  const cacheKey = 'infobip_all_known_senders_v3';
   const cached = memoryCache.get(cacheKey);
-  if (cached && (Date.now() - cached.time < 120000)) {
+  if (!forceRefresh && cached && (Date.now() - cached.time < 120000)) {
     return cached.data;
   }
 
@@ -1275,7 +1275,21 @@ async function getAllKnownInfobipSenders() {
     if (envSender.length >= 8) senders.add(envSender);
   }
 
-  // 1. Infobip Numbers API (/numbers/1/numbers?limit=1000)
+  // 1. Infobip WhatsApp Senders API (/whatsapp/1/senders) - inclui TODOS os remetentes de WABAs Embedded Signup (AvantGard, Netuno, etc.)
+  try {
+    const waRes = await getJson(INFOBIP_BASE_URL, '/whatsapp/1/senders', INFOBIP_API_KEY);
+    const waList = Array.isArray(waRes?.senders)
+      ? waRes.senders
+      : (Array.isArray(waRes?.results) ? waRes.results : (Array.isArray(waRes) ? waRes : []));
+    for (const item of waList) {
+      const num = String(item?.sender || item?.number || item?.phoneNumber || '').replace(/\D/g, '');
+      if (num.length >= 8) senders.add(num);
+    }
+  } catch (e) {
+    console.warn('[Senders] Falha ao consultar /whatsapp/1/senders:', e.message);
+  }
+
+  // 2. Infobip Numbers API (/numbers/1/numbers?limit=1000)
   try {
     const numRes = await getJson(INFOBIP_BASE_URL, '/numbers/1/numbers?limit=1000', INFOBIP_API_KEY);
     const numList = Array.isArray(numRes?.numbers) ? numRes.numbers : (Array.isArray(numRes) ? numRes : []);
@@ -1285,7 +1299,7 @@ async function getAllKnownInfobipSenders() {
     }
   } catch {}
 
-  // 2. Banco de Dados: client_submissions, dispatch_records e template_lifecycle_jobs
+  // 3. Banco de Dados: client_submissions, dispatch_records e template_lifecycle_jobs
   if (isPostgresConnected) {
     try {
       const [subRes, dispRes, lifeRes] = await Promise.all([
@@ -1315,34 +1329,51 @@ async function getAllKnownInfobipSenders() {
   return arr;
 }
 
-async function findInfobipTemplateOwner(templateName, templateId, rawSender) {
-  const allSenders = await getAllKnownInfobipSenders();
-  const ordered = [];
-  if (rawSender && rawSender.length >= 8) {
-    ordered.push(rawSender);
-    if (rawSender.length === 10 || rawSender.length === 11) ordered.push('55' + rawSender);
-  }
-  for (const s of allSenders) {
-    if (!ordered.includes(s)) ordered.push(s);
-  }
+async function findInfobipTemplateOwner(templateName, templateId, rawSender, businessAccountId = '') {
+  const scanSenders = async (senderList) => {
+    const ordered = [];
+    if (rawSender && rawSender.length >= 8) {
+      ordered.push(rawSender);
+      if (rawSender.length === 10 || rawSender.length === 11) ordered.push('55' + rawSender);
+    }
+    for (const s of senderList) {
+      if (!ordered.includes(s)) ordered.push(s);
+    }
 
-  // Consulta em lotes paralelos de 5 remetentes para localizar exatamente qual WABA/Sender é dono do template
-  for (let i = 0; i < ordered.length; i += 5) {
-    const batch = ordered.slice(i, i + 5);
-    const results = await Promise.all(batch.map(async (s) => {
-      try {
-        const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
-        if (resList && Array.isArray(resList.templates)) {
-          const found = resList.templates.find(
-            t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
-          );
-          if (found) return { sender: s, template: found };
-        }
-      } catch {}
-      return null;
-    }));
-    const hit = results.find(Boolean);
-    if (hit) return hit;
+    // Consulta em lotes paralelos de 5 remetentes para localizar exatamente qual WABA/Sender é dono do template
+    for (let i = 0; i < ordered.length; i += 5) {
+      const batch = ordered.slice(i, i + 5);
+      const results = await Promise.all(batch.map(async (s) => {
+        try {
+          const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
+          if (resList && Array.isArray(resList.templates)) {
+            const exactWabaHit = businessAccountId
+              ? resList.templates.find(
+                  t => String(t.businessAccountId || '') === String(businessAccountId) &&
+                       ((templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId)))
+                )
+              : null;
+            const found = exactWabaHit || resList.templates.find(
+              t => (templateName && t.name === templateName) || (templateId && String(t.id) === String(templateId))
+            );
+            if (found) return { sender: s, template: found };
+          }
+        } catch {}
+        return null;
+      }));
+      const hit = results.find(Boolean);
+      if (hit) return hit;
+    }
+    return null;
+  };
+
+  const cachedSenders = await getAllKnownInfobipSenders(false);
+  const firstTry = await scanSenders(cachedSenders);
+  if (firstTry) return firstTry;
+
+  const freshSenders = await getAllKnownInfobipSenders(true);
+  if (freshSenders.length !== cachedSenders.length || freshSenders.some(s => !cachedSenders.includes(s))) {
+    return await scanSenders(freshSenders);
   }
   return null;
 }
@@ -1360,12 +1391,15 @@ async function tryDeleteOnSender(sender, templateId, templateName) {
   for (const pathUrl of targets) {
     try {
       const resDel = await deleteJson(INFOBIP_BASE_URL, pathUrl, INFOBIP_API_KEY);
-      if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
-        return { ok: true, sender, pathUrl };
+      if (resDel && typeof resDel.statusCode === 'number' && resDel.statusCode >= 200 && resDel.statusCode < 300) {
+        console.log(`[Infobip DELETE] ✅ HTTP ${resDel.statusCode} -> ${pathUrl}`);
+        return { ok: true, sender, pathUrl, statusCode: resDel.statusCode };
       }
-      lastErr = resDel?.requestError?.serviceException?.text || resDel?.message || resDel?.raw || `HTTP ${resDel.statusCode}`;
+      lastErr = resDel?.requestError?.serviceException?.text || resDel?.message || resDel?.raw || `HTTP ${resDel?.statusCode}`;
+      console.warn(`[Infobip DELETE] ⚠️ HTTP ${resDel?.statusCode} -> ${pathUrl}: ${lastErr}`);
     } catch (e) {
       lastErr = e.message;
+      console.warn(`[Infobip DELETE] ⚠️ Exceção em ${pathUrl}: ${lastErr}`);
     }
   }
   return { ok: false, error: lastErr };
@@ -1375,6 +1409,7 @@ async function deleteInfobipTemplate(item) {
   const templateName = String(item?.name || item?.templateName || '').trim();
   const templateId = String(item?.id || '').trim();
   const rawSender = String(item?.sender || item?._sender || '').replace(/\D/g, '');
+  const businessAccountId = String(item?.businessAccountId || '').trim();
 
   if (!templateName && !templateId) {
     return { ok: false, name: templateName || templateId, error: 'Nome ou ID do template não informado.' };
@@ -1395,8 +1430,8 @@ async function deleteInfobipTemplate(item) {
     lastError = attempt.error;
   }
 
-  // Descobre o sender real consultando todos os remetentes cadastrados na Infobip
-  const owner = await findInfobipTemplateOwner(templateName, templateId, rawSender);
+  // Descobre o sender real consultando TODOS os remetentes WhatsApp cadastrados na Infobip
+  const owner = await findInfobipTemplateOwner(templateName, templateId, rawSender, businessAccountId);
   if (owner && owner.sender) {
     const targetName = owner.template?.name || templateName;
     const targetId = String(owner.template?.id || templateId || '');
@@ -1415,7 +1450,8 @@ async function deleteInfobipTemplate(item) {
   for (const targetPath of fallbackTargets) {
     try {
       const resDel = await deleteJson(INFOBIP_BASE_URL, targetPath, INFOBIP_API_KEY);
-      if (!resDel.statusCode || (resDel.statusCode >= 200 && resDel.statusCode < 300)) {
+      if (resDel && typeof resDel.statusCode === 'number' && resDel.statusCode >= 200 && resDel.statusCode < 300) {
+        console.log(`[Infobip DELETE v1] ✅ HTTP ${resDel.statusCode} -> ${targetPath}`);
         return { ok: true, name: templateName || templateId, id: templateId };
       }
       const fallbackErr = resDel?.requestError?.serviceException?.text || resDel?.raw || `HTTP ${resDel.statusCode}`;
@@ -1458,7 +1494,7 @@ async function stripMediaAndDeleteInfobipTemplate(item) {
 
   // Se o template possui mídia (foto, vídeo ou documento), edita removendo a mídia e salva antes de excluir
   const headerFmt = String(structure?.header?.format || '').toUpperCase();
-  const hasMediaHeader = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(headerFmt) || structure?.type === 'MEDIA';
+  const hasMediaHeader = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(headerFmt) || (String(structure?.type || '').toUpperCase() === 'MEDIA' && Boolean(structure?.header));
   let mediaStripped = false;
 
   if (hasMediaHeader) {
@@ -1619,16 +1655,19 @@ async function processTemplateLifecycleJobs() {
       `SELECT * FROM template_lifecycle_jobs WHERE status = 'ACTIVE' ORDER BY created_at ASC`
     );
 
-    // Coleta remetentes únicos para consultar status/categoria atualizados na Infobip
-    const sendersToCheck = new Set(['15559321381', '5511925399038']);
+    // Coleta TODOS os remetentes WhatsApp conhecidos (incluindo /whatsapp/1/senders) + remetentes dos jobs ativos
+    const knownSenders = await getAllKnownInfobipSenders();
+    const sendersToCheck = new Set(knownSenders);
     for (const job of activeJobs) {
       const clean = String(job.sender || '').replace(/\D/g, '');
       if (clean.length >= 8) sendersToCheck.add(clean);
     }
 
     const remoteTemplatesByName = new Map();
-    await Promise.all([
-      ...Array.from(sendersToCheck).map(async (s) => {
+    const senderArr = Array.from(sendersToCheck);
+    for (let i = 0; i < senderArr.length; i += 5) {
+      const batch = senderArr.slice(i, i + 5);
+      await Promise.all(batch.map(async (s) => {
         try {
           const resList = await getJson(INFOBIP_BASE_URL, `/whatsapp/2/senders/${s}/templates`, INFOBIP_API_KEY);
           if (resList && Array.isArray(resList.templates)) {
@@ -1637,20 +1676,19 @@ async function processTemplateLifecycleJobs() {
             }
           }
         } catch {}
-      }),
-      (async () => {
-        try {
-          const genRes = await getJson(INFOBIP_BASE_URL, '/whatsapp/1/templates?page=0&size=100', INFOBIP_API_KEY);
-          if (genRes && Array.isArray(genRes.results)) {
-            for (const t of genRes.results) {
-              if (!remoteTemplatesByName.has(t.name)) {
-                remoteTemplatesByName.set(t.name, t);
-              }
-            }
+      }));
+    }
+
+    try {
+      const genRes = await getJson(INFOBIP_BASE_URL, '/whatsapp/1/templates?page=0&size=100', INFOBIP_API_KEY);
+      if (genRes && Array.isArray(genRes.results)) {
+        for (const t of genRes.results) {
+          if (!remoteTemplatesByName.has(t.name)) {
+            remoteTemplatesByName.set(t.name, t);
           }
-        } catch {}
-      })()
-    ]);
+        }
+      }
+    } catch {}
 
     // Detecta TODOS os templates que estão ou viraram MARKETING e agenda exclusão automática (janela de 2 min para sinalização visual)
     for (const remote of remoteTemplatesByName.values()) {
@@ -1658,7 +1696,7 @@ async function processTemplateLifecycleJobs() {
       if (remoteCategory === 'MARKETING' && remote?.name) {
         const senderStr = String(remote._sender || '').replace(/\D/g, '');
         const existingRes = await pgPool.query(
-          `SELECT id, status, reason, auto_delete_at FROM template_lifecycle_jobs WHERE template_name = $1 ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, id DESC LIMIT 1`,
+          `SELECT id, status, reason, auto_delete_at, completed_at FROM template_lifecycle_jobs WHERE template_name = $1 ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, id DESC LIMIT 1`,
           [remote.name]
         );
         const existing = existingRes.rows[0];
@@ -1671,15 +1709,33 @@ async function processTemplateLifecycleJobs() {
              ON CONFLICT (template_name, sender) DO NOTHING`,
             [remote.name, String(remote.id || ''), senderStr, marketingDeleteAt, String(remote.status || '').toUpperCase()]
           ).catch(() => {});
+        } else if (existing.status === 'ACTIVE' && existing.reason === 'CONVERTED_TO_MARKETING' && senderStr) {
+          await pgPool.query(
+            `UPDATE template_lifecycle_jobs SET sender = COALESCE(NULLIF(sender, ''), $1) WHERE id = $2`,
+            [senderStr, existing.id]
+          ).catch(() => {});
         } else if (existing.status === 'ACTIVE' && existing.reason !== 'CONVERTED_TO_MARKETING' && existing.reason !== 'PENDING_DELETE_AFTER_MEDIA_STRIP') {
           const soonestDelete = existing.auto_delete_at && new Date(existing.auto_delete_at).getTime() < Date.now() + 2 * 60 * 1000
             ? existing.auto_delete_at
             : new Date(Date.now() + 2 * 60 * 1000);
           await pgPool.query(
             `UPDATE template_lifecycle_jobs
-             SET reason = 'CONVERTED_TO_MARKETING', last_infobip_category = 'MARKETING', auto_delete_at = $1
-             WHERE id = $2`,
-            [soonestDelete, existing.id]
+             SET reason = 'CONVERTED_TO_MARKETING', last_infobip_category = 'MARKETING', auto_delete_at = $1, sender = COALESCE(NULLIF(sender, ''), $2)
+             WHERE id = $3`,
+            [soonestDelete, senderStr, existing.id]
+          ).catch(() => {});
+        } else if (
+          existing.status === 'COMPLETED' &&
+          existing.reason !== 'CANCELLED' &&
+          existing.completed_at &&
+          (Date.now() - new Date(existing.completed_at).getTime() > 2 * 60 * 1000)
+        ) {
+          // Template marcado como COMPLETED há > 2 min mas ainda consta na Infobip como MARKETING -> reabre para excluir de verdade
+          await pgPool.query(
+            `UPDATE template_lifecycle_jobs
+             SET status = 'ACTIVE', reason = 'CONVERTED_TO_MARKETING', last_infobip_category = 'MARKETING', last_infobip_status = $1, auto_delete_at = $2, sender = COALESCE(NULLIF(sender, ''), $3), completed_at = NULL, error_message = NULL
+             WHERE id = $4`,
+            [String(remote.status || '').toUpperCase(), new Date(Date.now() + 60 * 1000), senderStr, existing.id]
           ).catch(() => {});
         }
       }
@@ -1696,7 +1752,7 @@ async function processTemplateLifecycleJobs() {
       const remoteStatus = String(remote?.status || '').toUpperCase();
       const remoteCategory = String(remote?.category || '').toUpperCase();
       const remoteHeaderFmt = String(remote?.structure?.header?.format || '').toUpperCase();
-      const remoteHasMedia = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(remoteHeaderFmt) || remote?.structure?.type === 'MEDIA';
+      const remoteHasMedia = ['IMAGE', 'VIDEO', 'DOCUMENT'].includes(remoteHeaderFmt) || (String(remote?.structure?.type || '').toUpperCase() === 'MEDIA' && Boolean(remote?.structure?.header));
       const inQuickReview = ['PENDING', 'IN_APPEAL', 'UNDER_REVIEW'].includes(remoteStatus);
       const isPausedStatus = remoteStatus.includes('PAUSED'); // FIRST_PAUSED, SECOND_PAUSED, PAUSED
       const isDueAutoDelete = job.auto_delete_at && new Date(job.auto_delete_at).getTime() <= nowMs;
@@ -1719,23 +1775,26 @@ async function processTemplateLifecycleJobs() {
           const delRes = await deleteInfobipTemplate({
             id: remote.id || job.template_id,
             name: job.template_name,
-            sender: remote._sender || job.sender
+            sender: remote._sender || job.sender,
+            businessAccountId: remote.businessAccountId
           });
 
           if (delRes.ok) {
+            console.log(`[Lifecycle Worker] ✅ AUTO_DELETED_AFTER_MEDIA_STRIP concluído para "${job.template_name}" (sender: ${delRes.sender || remote._sender || job.sender})`);
             await pgPool.query(
               `UPDATE template_lifecycle_jobs
-               SET status = 'COMPLETED', reason = 'AUTO_DELETED_AFTER_MEDIA_STRIP', last_infobip_category = COALESCE(NULLIF($1, ''), last_infobip_category), last_infobip_status = $2, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP, error_message = NULL
-               WHERE id = $3`,
-              [remoteCategory, remoteStatus, job.id]
+               SET status = 'COMPLETED', reason = 'AUTO_DELETED_AFTER_MEDIA_STRIP', sender = COALESCE(NULLIF($1, ''), sender), last_infobip_category = COALESCE(NULLIF($2, ''), last_infobip_category), last_infobip_status = $3, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP, error_message = NULL
+               WHERE id = $4`,
+              [String(delRes.sender || remote._sender || ''), remoteCategory, remoteStatus, job.id]
             );
             clearMetaTemplatesCache();
             await recordAuditLog(null, 'LifecycleWorker', 'AUTO_DELETED_AFTER_MEDIA_STRIP', 'meta_templates', {
               templateName: job.template_name,
-              sender: remote._sender || job.sender,
+              sender: delRes.sender || remote._sender || job.sender,
               finalStatus: remoteStatus
             }, '127.0.0.1');
           } else {
+            console.error(`[Lifecycle Worker] ❌ Falha em AUTO_DELETED_AFTER_MEDIA_STRIP para "${job.template_name}": ${delRes.error}`);
             await pgPool.query(
               `UPDATE template_lifecycle_jobs
                SET last_infobip_status = $1, last_checked_at = CURRENT_TIMESTAMP, error_message = $2
@@ -1763,15 +1822,22 @@ async function processTemplateLifecycleJobs() {
             ? 'AUTO_DELETED_MARKETING'
             : 'AUTO_DELETE_1H';
 
-        console.log(`[Lifecycle Worker] Executando ${completionReason} para template "${job.template_name}"`);
+        console.log(`[Lifecycle Worker] Executando ${completionReason} para template "${job.template_name}" (status=${remoteStatus || '?'}, sender=${remote?._sender || job.sender || 'auto'})`);
 
-        const result = await stripMediaAndDeleteInfobipTemplate({
+        const targetItem = {
           id: remote?.id || job.template_id,
           name: job.template_name,
           sender: remote?._sender || job.sender,
+          businessAccountId: remote?.businessAccountId,
           category: remote?.category,
           structure: remote?.structure
-        });
+        };
+
+        // Somente templates PAUSED precisam remover mídia (PATCH) antes de excluir;
+        // MARKETING/1h ativos ou rejeitados são excluídos diretamente sem voltar para PENDING.
+        const result = isPausedStatus
+          ? await stripMediaAndDeleteInfobipTemplate(targetItem)
+          : await deleteInfobipTemplate(targetItem);
 
         if (result.ok && result.pendingReview) {
           // Mídia removida; agora aguarda próximo ciclo (1-5 min) até sair de PENDING
@@ -1779,19 +1845,21 @@ async function processTemplateLifecycleJobs() {
         }
 
         if (result.ok) {
+          console.log(`[Lifecycle Worker] ✅ ${completionReason} concluído para "${job.template_name}" (sender: ${result.sender || targetItem.sender || '?'})`);
           await pgPool.query(
             `UPDATE template_lifecycle_jobs
-             SET status = 'COMPLETED', reason = $1, last_infobip_category = COALESCE(NULLIF($2, ''), last_infobip_category), last_infobip_status = $3, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP
-             WHERE id = $4`,
-            [completionReason, remoteCategory, remoteStatus || completionReason, job.id]
+             SET status = 'COMPLETED', reason = $1, sender = COALESCE(NULLIF($2, ''), sender), last_infobip_category = COALESCE(NULLIF($3, ''), last_infobip_category), last_infobip_status = $4, last_checked_at = CURRENT_TIMESTAMP, completed_at = CURRENT_TIMESTAMP, error_message = NULL
+             WHERE id = $5`,
+            [completionReason, String(result.sender || targetItem.sender || ''), remoteCategory, remoteStatus || completionReason, job.id]
           );
           clearMetaTemplatesCache();
           await recordAuditLog(null, 'LifecycleWorker', completionReason, 'meta_templates', {
             templateName: job.template_name,
-            sender: job.sender,
-            mediaStripped: result.mediaStripped
+            sender: result.sender || targetItem.sender || job.sender,
+            mediaStripped: Boolean(result.mediaStripped)
           }, '127.0.0.1');
         } else {
+          console.error(`[Lifecycle Worker] ❌ Falha em ${completionReason} para "${job.template_name}": ${result.error}`);
           await pgPool.query(
             `UPDATE template_lifecycle_jobs
              SET last_infobip_status = $1, last_infobip_category = COALESCE(NULLIF($2, ''), last_infobip_category), last_checked_at = CURRENT_TIMESTAMP, error_message = $3
