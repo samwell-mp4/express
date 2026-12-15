@@ -57,7 +57,9 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
     // Lifecycle jobs (Auto-exclusão 1h + Monitoramento de Pausados + Marketing)
     const [lifecycleJobs, setLifecycleJobs] = useState<TemplateLifecycleJob[]>([]);
     const [recentAutoDeleted, setRecentAutoDeleted] = useState<TemplateLifecycleJob[]>([]);
-    const [showAutoDeletedLog, setShowAutoDeletedLog] = useState<boolean>(false);
+    const [showAutoDeletedLog, setShowAutoDeletedLog] = useState<boolean>(true);
+    const [isFloatingMonitorOpen, setIsFloatingMonitorOpen] = useState<boolean>(false);
+    const [isFloatingMonitorMinimized, setIsFloatingMonitorMinimized] = useState<boolean>(false);
     const [nowTick, setNowTick] = useState<number>(() => Date.now());
     const [isCleaningPaused, setIsCleaningPaused] = useState<boolean>(false);
 
@@ -113,6 +115,18 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
         const { jobs, recentCompleted } = await templateService.getLifecycleJobs();
         setLifecycleJobs(jobs);
         setRecentAutoDeleted(recentCompleted);
+
+        const hasPendingReview = jobs.some(
+            j => j.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' || j.reason === 'CONVERTED_TO_MARKETING'
+        );
+        if (hasPendingReview) {
+            setIsFloatingMonitorOpen(true);
+        }
+
+        if (recentCompleted.length > 0) {
+            const completedNames = new Set(recentCompleted.map(c => c.template_name));
+            setTemplates(prev => prev.filter(t => !completedNames.has(t.name)));
+        }
     };
 
     // Load all recent/historical templates + lifecycle jobs on mount
@@ -135,7 +149,13 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
             loadLifecycleJobs();
         };
         window.addEventListener('meta_templates_deleted', onDeleted);
-        return () => window.removeEventListener('meta_templates_deleted', onDeleted);
+        const lifecycleTimer = setInterval(() => {
+            loadLifecycleJobs();
+        }, 6000);
+        return () => {
+            window.removeEventListener('meta_templates_deleted', onDeleted);
+            clearInterval(lifecycleTimer);
+        };
     }, []);
 
     // Timer de contagem regressiva (1s) somente quando há jobs com auto_delete_at
@@ -1813,8 +1833,8 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             )}
 
-            {/* Banner: Histórico recente de auto-exclusões (Marketing / Pausados / 1h) */}
-            {recentAutoDeleted.length > 0 && (
+            {/* Banner: Monitor em Tempo Real (Pendentes de Análise + Excluídos Recentemente) */}
+            {(lifecycleJobs.length > 0 || recentAutoDeleted.length > 0) && (
                 <div style={{
                     background: '#fff7ed',
                     border: '1px solid #fed7aa',
@@ -1822,50 +1842,89 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                     padding: '10px 16px'
                 }}>
                     <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: '8px' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 700, color: '#9a3412' }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 700, color: '#9a3412', flexWrap: 'wrap' }}>
                             <AlertTriangle size={15} color="#ea580c" />
                             <span>
-                                {recentAutoDeleted.length} template(s) auto-excluído(s) recentemente (virou MARKETING, PAUSED ou 1h)
+                                Monitor Tempo Real: {lifecycleJobs.filter(j => j.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' || j.reason === 'CONVERTED_TO_MARKETING' || j.auto_delete_at).length} pendente(s) • {recentAutoDeleted.length} excluído(s) recentemente
                             </span>
                         </div>
-                        <button
-                            type="button"
-                            onClick={() => setShowAutoDeletedLog(prev => !prev)}
-                            style={{
-                                background: '#ffedd5',
-                                border: '1px solid #fdba74',
-                                borderRadius: '6px',
-                                padding: '3px 10px',
-                                fontSize: '11.5px',
-                                fontWeight: 600,
-                                color: '#9a3412',
-                                cursor: 'pointer'
-                            }}
-                        >
-                            {showAutoDeletedLog ? 'Ocultar lista' : 'Ver quais foram excluídos'}
-                        </button>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '6px' }}>
+                            <button
+                                type="button"
+                                onClick={() => {
+                                    setIsFloatingMonitorOpen(true);
+                                    setIsFloatingMonitorMinimized(false);
+                                }}
+                                style={{
+                                    background: '#ffffff',
+                                    border: '1px solid #fdba74',
+                                    borderRadius: '6px',
+                                    padding: '3px 10px',
+                                    fontSize: '11.5px',
+                                    fontWeight: 600,
+                                    color: '#9a3412',
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                Abrir Janelinha Flutuante
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setShowAutoDeletedLog(prev => !prev)}
+                                style={{
+                                    background: '#ffedd5',
+                                    border: '1px solid #fdba74',
+                                    borderRadius: '6px',
+                                    padding: '3px 10px',
+                                    fontSize: '11.5px',
+                                    fontWeight: 600,
+                                    color: '#9a3412',
+                                    cursor: 'pointer'
+                                }}
+                            >
+                                {showAutoDeletedLog ? 'Ocultar log' : 'Ver log em tempo real'}
+                            </button>
+                        </div>
                     </div>
                     {showAutoDeletedLog && (
                         <div style={{
                             marginTop: '10px',
-                            maxHeight: '150px',
+                            maxHeight: '190px',
                             overflowY: 'auto',
                             display: 'flex',
                             flexDirection: 'column',
-                            gap: '4px',
+                            gap: '5px',
                             borderTop: '1px solid #fed7aa',
                             paddingTop: '8px',
                             fontSize: '12px'
                         }}>
+                            {lifecycleJobs
+                                .filter(j => j.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' || j.reason === 'CONVERTED_TO_MARKETING' || j.auto_delete_at || j.error_message)
+                                .map(job => (
+                                    <div key={`active_${job.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', background: '#fffbeb', padding: '5px 8px', borderRadius: '6px', border: '1px solid #fde68a', color: '#92400e' }}>
+                                        <span>
+                                            <strong>⏳ {job.template_name}</strong>
+                                            {job.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' && ` — Mídia removida • Aguardando ficar Ativo para excluir (Status Infobip: ${job.last_infobip_status || 'PENDING'})`}
+                                            {job.reason === 'CONVERTED_TO_MARKETING' && ` — 🚨 Virou MARKETING • Exclusão agendada (${job.last_infobip_status || ''})`}
+                                            {job.reason !== 'PENDING_DELETE_AFTER_MEDIA_STRIP' && job.reason !== 'CONVERTED_TO_MARKETING' && job.auto_delete_at && ' — ⏱️ Auto-exclusão programada'}
+                                            {job.error_message && ` — ⚠️ ${job.error_message}`}
+                                        </span>
+                                        <span style={{ fontSize: '11px', color: '#b45309', whiteSpace: 'nowrap' }}>
+                                            {job.last_checked_at ? `Verificado ${new Date(job.last_checked_at).toLocaleTimeString('pt-BR')}` : 'Na fila'}
+                                        </span>
+                                    </div>
+                                ))}
                             {recentAutoDeleted.map(item => (
-                                <div key={item.id} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', color: '#7c2d12' }}>
+                                <div key={`done_${item.id}`} style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: '8px', background: '#f0fdf4', padding: '5px 8px', borderRadius: '6px', border: '1px solid #bbf7d0', color: '#166534' }}>
                                     <span>
-                                        <strong>{item.template_name}</strong>
+                                        <strong>✅ {item.template_name}</strong>
+                                        {item.reason === 'AUTO_DELETED_AFTER_MEDIA_STRIP' && ` — Mídia removida + análise concluída (excluído automaticamente${item.last_infobip_status ? ` • ${item.last_infobip_status}` : ''})`}
                                         {item.reason === 'AUTO_DELETED_MARKETING' && ' — 🚨 Virou MARKETING (excluído automaticamente)'}
                                         {item.reason?.startsWith('AUTO_PAUSED_') && ` — ⏸️ Pausado (${item.reason.replace('AUTO_PAUSED_', '')})`}
                                         {item.reason === 'AUTO_DELETE_1H' && ' — ⏱️ Auto-exclusão (1h)'}
+                                        {item.reason?.startsWith('MANUAL_') && ' — Excluído manualmente'}
                                     </span>
-                                    <span style={{ fontSize: '11px', color: '#9a3412', whiteSpace: 'nowrap' }}>
+                                    <span style={{ fontSize: '11px', color: '#15803d', whiteSpace: 'nowrap' }}>
                                         {item.completed_at ? new Date(item.completed_at).toLocaleString('pt-BR') : ''}
                                     </span>
                                 </div>
@@ -2801,6 +2860,109 @@ export const TemplateGallery: React.FC<TemplateGalleryProps> = ({
                 </div>
             )}
                 </>
+            )}
+
+            {/* Janelinha Flutuante: Monitor em Tempo Real (Pendentes vs Excluídos) */}
+            {isFloatingMonitorOpen && (
+                <div style={{
+                    position: 'fixed',
+                    right: '20px',
+                    bottom: '20px',
+                    width: isFloatingMonitorMinimized ? '300px' : '420px',
+                    maxWidth: 'calc(100vw - 32px)',
+                    background: '#ffffff',
+                    border: '1px solid #cbd5e1',
+                    borderRadius: '12px',
+                    boxShadow: '0 20px 35px -10px rgba(15, 23, 42, 0.25)',
+                    zIndex: 1100,
+                    overflow: 'hidden'
+                }}>
+                    <div style={{
+                        padding: '10px 14px',
+                        background: 'linear-gradient(135deg, #0f172a 0%, #1e293b 100%)',
+                        color: '#ffffff',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: '8px'
+                    }}>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '8px', fontSize: '12.5px', fontWeight: 700 }}>
+                            <Clock size={14} color="#38bdf8" />
+                            <span>
+                                Monitor Templates ({lifecycleJobs.filter(j => j.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' || j.reason === 'CONVERTED_TO_MARKETING' || j.auto_delete_at).length} pend. / {recentAutoDeleted.length} excl.)
+                            </span>
+                        </div>
+                        <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
+                            <button
+                                type="button"
+                                onClick={() => setIsFloatingMonitorMinimized(prev => !prev)}
+                                style={{ background: 'rgba(255,255,255,0.14)', border: 'none', color: '#fff', borderRadius: '5px', padding: '2px 7px', fontSize: '11px', cursor: 'pointer' }}
+                            >
+                                {isFloatingMonitorMinimized ? 'Expandir' : 'Minimizar'}
+                            </button>
+                            <button
+                                type="button"
+                                onClick={() => setIsFloatingMonitorOpen(false)}
+                                style={{ background: 'rgba(255,255,255,0.14)', border: 'none', color: '#fff', borderRadius: '5px', padding: '2px 6px', fontSize: '11px', cursor: 'pointer' }}
+                            >
+                                ✕
+                            </button>
+                        </div>
+                    </div>
+
+                    {!isFloatingMonitorMinimized && (
+                        <div style={{ maxHeight: '300px', overflowY: 'auto', padding: '10px 12px', display: 'flex', flexDirection: 'column', gap: '6px', fontSize: '11.5px' }}>
+                            {lifecycleJobs
+                                .filter(j => j.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' || j.reason === 'CONVERTED_TO_MARKETING' || j.auto_delete_at || j.error_message)
+                                .map(job => (
+                                    <div key={`flt_act_${job.id}`} style={{ background: '#fffbeb', border: '1px solid #fde68a', borderRadius: '7px', padding: '7px 9px', color: '#92400e' }}>
+                                        <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px', fontWeight: 700 }}>
+                                            <span>⏳ {job.template_name}</span>
+                                            <span>{job.last_infobip_status || 'PENDING'}</span>
+                                        </div>
+                                        <div style={{ fontSize: '11px', marginTop: '2px' }}>
+                                            {job.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP'
+                                                ? 'Mídia removida — aguardando ficar Ativo para excluir (1-5 min)'
+                                                : job.reason === 'CONVERTED_TO_MARKETING'
+                                                    ? 'Virou MARKETING — exclusão automática agendada'
+                                                    : 'Auto-exclusão agendada'}
+                                        </div>
+                                        {job.error_message && (
+                                            <div style={{ fontSize: '11px', color: '#dc2626', marginTop: '2px' }}>
+                                                ⚠️ {job.error_message}
+                                            </div>
+                                        )}
+                                    </div>
+                                ))}
+
+                            {recentAutoDeleted.slice(0, 12).map(item => (
+                                <div key={`flt_done_${item.id}`} style={{ background: '#f0fdf4', border: '1px solid #bbf7d0', borderRadius: '7px', padding: '7px 9px', color: '#166534' }}>
+                                    <div style={{ display: 'flex', justifyContent: 'space-between', gap: '6px', fontWeight: 700 }}>
+                                        <span>✅ {item.template_name}</span>
+                                        <span style={{ fontWeight: 500, fontSize: '10.5px' }}>
+                                            {item.completed_at ? new Date(item.completed_at).toLocaleTimeString('pt-BR') : ''}
+                                        </span>
+                                    </div>
+                                    <div style={{ fontSize: '11px', marginTop: '2px' }}>
+                                        {item.reason === 'AUTO_DELETED_AFTER_MEDIA_STRIP'
+                                            ? 'Excluído após remoção de mídia e análise'
+                                            : item.reason === 'AUTO_DELETED_MARKETING'
+                                                ? 'Excluído automaticamente (MARKETING)'
+                                                : item.reason?.startsWith('AUTO_PAUSED_')
+                                                    ? `Excluído (${item.reason.replace('AUTO_PAUSED_', '')})`
+                                                    : 'Excluído com sucesso'}
+                                    </div>
+                                </div>
+                            ))}
+
+                            {lifecycleJobs.filter(j => j.reason === 'PENDING_DELETE_AFTER_MEDIA_STRIP' || j.reason === 'CONVERTED_TO_MARKETING' || j.auto_delete_at).length === 0 && recentAutoDeleted.length === 0 && (
+                                <div style={{ textAlign: 'center', padding: '14px', color: '#64748b' }}>
+                                    Nenhum template pendente ou excluído recentemente.
+                                </div>
+                            )}
+                        </div>
+                    )}
+                </div>
             )}
         </div>
     );

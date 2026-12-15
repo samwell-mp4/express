@@ -1658,7 +1658,7 @@ async function processTemplateLifecycleJobs() {
       if (remoteCategory === 'MARKETING' && remote?.name) {
         const senderStr = String(remote._sender || '').replace(/\D/g, '');
         const existingRes = await pgPool.query(
-          `SELECT id, status, reason, auto_delete_at FROM template_lifecycle_jobs WHERE template_name = $1 LIMIT 1`,
+          `SELECT id, status, reason, auto_delete_at FROM template_lifecycle_jobs WHERE template_name = $1 ORDER BY CASE WHEN status = 'ACTIVE' THEN 0 ELSE 1 END, id DESC LIMIT 1`,
           [remote.name]
         );
         const existing = existingRes.rows[0];
@@ -1671,7 +1671,7 @@ async function processTemplateLifecycleJobs() {
              ON CONFLICT (template_name, sender) DO NOTHING`,
             [remote.name, String(remote.id || ''), senderStr, marketingDeleteAt, String(remote.status || '').toUpperCase()]
           ).catch(() => {});
-        } else if (existing.status === 'ACTIVE' && existing.reason !== 'CONVERTED_TO_MARKETING') {
+        } else if (existing.status === 'ACTIVE' && existing.reason !== 'CONVERTED_TO_MARKETING' && existing.reason !== 'PENDING_DELETE_AFTER_MEDIA_STRIP') {
           const soonestDelete = existing.auto_delete_at && new Date(existing.auto_delete_at).getTime() < Date.now() + 2 * 60 * 1000
             ? existing.auto_delete_at
             : new Date(Date.now() + 2 * 60 * 1000);
@@ -1831,7 +1831,7 @@ async function processTemplateLifecycleJobs() {
   }
 }
 
-setInterval(processTemplateLifecycleJobs, 45000);
+setInterval(processTemplateLifecycleJobs, 30000);
 
 // -------------------------------------------------------------
 // INFOBIP DELIVERY REPORTS (DLR) REAL-TIME SYNC ENGINE
@@ -4243,7 +4243,7 @@ const server = http.createServer(async (req, res) => {
       if (!isPostgresConnected) return sendJson({ success: true, jobs: [], recentCompleted: [] });
       const [activeRes, completedRes] = await Promise.all([
         pgPool.query(
-          `SELECT id, template_name, template_id, sender, auto_delete_at, watch_paused, status, reason, last_infobip_category, last_infobip_status, last_checked_at, created_at
+          `SELECT id, template_name, template_id, sender, auto_delete_at, watch_paused, status, reason, last_infobip_category, last_infobip_status, last_checked_at, created_at, error_message
            FROM template_lifecycle_jobs
            WHERE status = 'ACTIVE'
            ORDER BY auto_delete_at ASC NULLS LAST, created_at DESC`

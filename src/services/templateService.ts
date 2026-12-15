@@ -15,6 +15,7 @@ export interface TemplateLifecycleJob {
     last_checked_at?: string;
     completed_at?: string;
     created_at?: string;
+    error_message?: string | null;
 }
 
 export interface TemplateDeleteJobLog {
