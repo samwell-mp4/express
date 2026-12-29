@@ -3668,33 +3668,42 @@ const server = http.createServer(async (req, res) => {
         .slice(0, 40) || 'lista_disparo';
       const nowD = new Date();
       const dateSuffix = `${String(nowD.getDate()).padStart(2, '0')}${String(nowD.getMonth() + 1).padStart(2, '0')}`;
-      const listTag = `${cleanTag}_${dateSuffix}`;
+      const baseTag = `${cleanTag}_${dateSuffix}`;
+
+      // Divide automaticamente em etiquetas de 5.000 em 5.000 contatos: 0..4999 -> _1, 5000..9999 -> _2, etc.
+      const TAG_CHUNK_SIZE = 5000;
+      const usedTagsSet = new Set();
+      const allPeople = [];
+
+      for (const c of contacts) {
+        let phone = String(c?.telefone || c?.phone || '').replace(/\D/g, '');
+        if (phone.length < 8) continue;
+        if (phone.length === 10 || phone.length === 11) phone = '55' + phone;
+        const firstName = String(c?.nome || c?.name || 'Contato').trim().slice(0, 60);
+        const tagIndex = Math.floor(allPeople.length / TAG_CHUNK_SIZE) + 1;
+        const contactTag = `${baseTag}_${tagIndex}`;
+        usedTagsSet.add(contactTag);
+
+        allPeople.push({
+          firstName: firstName || 'Contato',
+          contactInformation: {
+            phone: [{ number: phone }]
+          },
+          tags: [contactTag]
+        });
+      }
 
       const BATCH_SIZE = 500;
       let syncedCount = 0;
       let failedBatches = 0;
       let lastError = null;
+      const peopleApiKey = process.env.INFOBIP_PEOPLE_API_KEY || INFOBIP_API_KEY;
 
-      for (let i = 0; i < contacts.length; i += BATCH_SIZE) {
-        const chunk = contacts.slice(i, i + BATCH_SIZE);
-        const people = [];
-        for (const c of chunk) {
-          let phone = String(c?.telefone || c?.phone || '').replace(/\D/g, '');
-          if (phone.length < 8) continue;
-          if (phone.length === 10 || phone.length === 11) phone = '55' + phone;
-          const firstName = String(c?.nome || c?.name || 'Contato').trim().slice(0, 60);
-          people.push({
-            firstName: firstName || 'Contato',
-            contactInformation: {
-              phone: [{ number: phone }]
-            },
-            tags: [listTag]
-          });
-        }
+      for (let i = 0; i < allPeople.length; i += BATCH_SIZE) {
+        const people = allPeople.slice(i, i + BATCH_SIZE);
         if (people.length === 0) continue;
 
         try {
-          const peopleApiKey = process.env.INFOBIP_PEOPLE_API_KEY || INFOBIP_API_KEY;
           const resBatch = await postJson(INFOBIP_BASE_URL, '/people/2/persons/batch', peopleApiKey, { people });
           if (resBatch && typeof resBatch.statusCode === 'number' && resBatch.statusCode >= 200 && resBatch.statusCode < 300) {
             syncedCount += people.length;
@@ -3714,18 +3723,20 @@ const server = http.createServer(async (req, res) => {
         }
       }
 
+      const tagsList = Array.from(usedTagsSet);
       await recordAuditLog(currentUser?.id, currentUser?.name, 'QUICK_DISPATCH_SYNC_INFOBIP_LIST', 'quick_dispatches', {
         listName: rawListName,
-        listTag,
-        totalContacts: contacts.length,
+        tags: tagsList,
+        totalContacts: allPeople.length,
         syncedCount,
         failedBatches
       }, clientIp).catch(() => {});
 
       return sendJson({
         success: syncedCount > 0 || failedBatches === 0,
-        tag: listTag,
-        totalContacts: contacts.length,
+        tag: tagsList.join(', '),
+        tags: tagsList,
+        totalContacts: allPeople.length,
         syncedCount,
         failedBatches,
         error: syncedCount === 0 && lastError ? lastError : null

@@ -155,6 +155,7 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
     const [infobipListSync, setInfobipListSync] = useState<{
         status: 'IDLE' | 'SYNCING' | 'SYNCED' | 'ERROR';
         tag?: string;
+        tags?: string[];
         syncedCount?: number;
         error?: string;
     }>({ status: 'IDLE' });
@@ -255,12 +256,14 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
             });
             const data = await res.json().catch(() => ({}));
             if (res.ok && data.success) {
+                const tagsArr: string[] = Array.isArray(data.tags) ? data.tags : (data.tag ? [data.tag] : []);
                 setInfobipListSync({
                     status: 'SYNCED',
                     tag: data.tag,
+                    tags: tagsArr,
                     syncedCount: data.syncedCount
                 });
-                showToast(`✓ ${Number(data.syncedCount || 0).toLocaleString('pt-BR')} contatos enviados para a Infobip (Tag: ${data.tag})`);
+                showToast(`✓ ${Number(data.syncedCount || 0).toLocaleString('pt-BR')} contatos enviados para a Infobip (${tagsArr.length} etiqueta(s): ${tagsArr.join(', ')})`);
             } else {
                 setInfobipListSync({
                     status: 'ERROR',
@@ -1274,7 +1277,7 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                                             color: infobipListSync.status === 'SYNCED' ? '#065f46' : (infobipListSync.status === 'ERROR' ? '#b91c1c' : '#1e40af')
                                         }}>
                                             {infobipListSync.status === 'SYNCING' && `⏳ Enviando ${contacts.length.toLocaleString('pt-BR')} contatos automaticamente para a Infobip...`}
-                                            {infobipListSync.status === 'SYNCED' && `✅ Lista enviada para a Infobip (${Number(infobipListSync.syncedCount || 0).toLocaleString('pt-BR')} contatos • Tag: ${infobipListSync.tag})`}
+                                            {infobipListSync.status === 'SYNCED' && `✅ Lista enviada para a Infobip (${Number(infobipListSync.syncedCount || 0).toLocaleString('pt-BR')} contatos • Etiquetas: ${(infobipListSync.tags && infobipListSync.tags.length > 0 ? infobipListSync.tags.join(', ') : infobipListSync.tag)})`}
                                             {infobipListSync.status === 'ERROR' && `⚠️ Falha ao enviar lista para Infobip People: ${infobipListSync.error}`}
                                             {infobipListSync.status === 'IDLE' && 'Lista pronta para sincronizar com a Infobip'}
                                         </span>
