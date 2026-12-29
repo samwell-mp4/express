@@ -718,11 +718,11 @@ function postJson(host, reqPath, key, bodyData) {
       resp.on('data', chunk => data += chunk);
       resp.on('end', () => {
         try {
-          const parsed = JSON.parse(data);
-          if (resp.statusCode && resp.statusCode >= 400 && typeof parsed === 'object') {
-            parsed.statusCode = resp.statusCode;
-          }
-          resolve(parsed);
+          const parsed = data ? JSON.parse(data) : {};
+          const resObj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+            ? { ...parsed, statusCode: resp.statusCode }
+            : { data: parsed, statusCode: resp.statusCode };
+          resolve(resObj);
         } catch {
           resolve({ raw: data, statusCode: resp.statusCode });
         }
@@ -759,11 +759,11 @@ function putJson(host, reqPath, key, bodyData) {
       resp.on('data', chunk => data += chunk);
       resp.on('end', () => {
         try {
-          const parsed = JSON.parse(data);
-          if (resp.statusCode && resp.statusCode >= 400 && typeof parsed === 'object') {
-            parsed.statusCode = resp.statusCode;
-          }
-          resolve(parsed);
+          const parsed = data ? JSON.parse(data) : {};
+          const resObj = (parsed && typeof parsed === 'object' && !Array.isArray(parsed))
+            ? { ...parsed, statusCode: resp.statusCode }
+            : { data: parsed, statusCode: resp.statusCode };
+          resolve(resObj);
         } catch {
           resolve({ raw: data, statusCode: resp.statusCode });
         }
@@ -3694,13 +3694,19 @@ const server = http.createServer(async (req, res) => {
         if (people.length === 0) continue;
 
         try {
-          const resBatch = await postJson(INFOBIP_BASE_URL, '/people/2/persons/batch', INFOBIP_API_KEY, { people });
+          const peopleApiKey = process.env.INFOBIP_PEOPLE_API_KEY || INFOBIP_API_KEY;
+          const resBatch = await postJson(INFOBIP_BASE_URL, '/people/2/persons/batch', peopleApiKey, { people });
           if (resBatch && typeof resBatch.statusCode === 'number' && resBatch.statusCode >= 200 && resBatch.statusCode < 300) {
             syncedCount += people.length;
           } else {
             failedBatches++;
-            lastError = resBatch?.requestError?.serviceException?.text || resBatch?.message || resBatch?.raw || `HTTP ${resBatch?.statusCode}`;
-            console.warn(`[QuickDispatch] Infobip People batch falhou (HTTP ${resBatch?.statusCode}):`, lastError);
+            const rawErr = resBatch?.requestError?.serviceException?.text || resBatch?.message || resBatch?.raw || `HTTP ${resBatch?.statusCode}`;
+            const isAuthErr = resBatch?.statusCode === 401 || resBatch?.statusCode === 403 || String(rawErr).toLowerCase().includes('invalid login');
+            lastError = isAuthErr
+              ? `API Key da Infobip sem permissão "people:manage" (${rawErr}). Habilite o escopo "people:manage" em Ferramentas para Desenvolvedores > Chaves de API na Infobip. (Você ainda pode avançar e disparar normalmente!)`
+              : rawErr;
+            console.warn(`[QuickDispatch] Infobip People batch falhou (HTTP ${resBatch?.statusCode}):`, rawErr);
+            if (isAuthErr) break;
           }
         } catch (batchErr) {
           failedBatches++;
