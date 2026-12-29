@@ -284,6 +284,25 @@ export const Sidebar: React.FC<SidebarProps> = ({
                         </span>
                     </button>
 
+                    {/* TAB: DISPARO RÁPIDO (7 ETAPAS) */}
+                    <button
+                        className={`sidebar-nav-item ${activeTab === 'quick-dispatch' ? 'active' : ''}`}
+                        onClick={() => handleTabClick('quick-dispatch')}
+                    >
+                        <Zap size={16} />
+                        <span style={{ flex: 1 }}>Disparo Rápido</span>
+                        <span style={{
+                            background: '#dcfce7',
+                            color: '#15803d',
+                            padding: '1px 6px',
+                            borderRadius: '4px',
+                            fontSize: '11px',
+                            fontWeight: 600
+                        }}>
+                            Novo
+                        </span>
+                    </button>
+
                     {/* TAB: CRIAR TEMPLATE */}
                     <button
                         className={`sidebar-nav-item ${activeTab === 'create-template' ? 'active' : ''}`}

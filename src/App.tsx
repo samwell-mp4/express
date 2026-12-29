@@ -15,6 +15,7 @@ import { SpreadsheetCleaner } from './components/SpreadsheetCleaner';
 import { MediaHostingManager } from './components/MediaHostingManager';
 import { LinkRotatorManager } from './components/LinkRotatorManager';
 import { EmbeddedSenderSignup } from './components/EmbeddedSenderSignup';
+import { QuickDispatchWizard } from './components/QuickDispatchWizard';
 import { FolderOpen, Bookmark, Copy, X, Search, CheckCircle2, Trash2 } from 'lucide-react';
 import { ParsedContact, SenderConfig, PlaceholderMapping, RedisQueueStatus, AppTab, ClientSubmission, InfobipAccountTemplate } from './types';
 import { api } from './services/api';
@@ -596,6 +597,13 @@ export const App: React.FC = () => {
 
             {/* Main Content Area */}
             <main className="main-content">
+                {/* TAB: DISPARO RÁPIDO (7 ETAPAS) */}
+                {activeTab === 'quick-dispatch' && (
+                    <QuickDispatchWizard
+                        onNavigateToMonitor={() => setActiveTab('redis')}
+                    />
+                )}
+
                 {/* TAB: UPLOAD DE CLIENTES */}
                 {activeTab === 'upload-clientes' && (
                     <ClientUpload 

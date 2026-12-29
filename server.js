@@ -521,6 +521,27 @@ async function initDB() {
       )
     `);
 
+    await client.query(`
+      CREATE TABLE IF NOT EXISTS quick_dispatches (
+        id SERIAL PRIMARY KEY,
+        user_id INTEGER,
+        created_by TEXT,
+        submission_id INTEGER,
+        title TEXT NOT NULL DEFAULT 'Novo Disparo Rápido',
+        status TEXT NOT NULL DEFAULT 'CONFIGURING',
+        current_step INTEGER NOT NULL DEFAULT 1,
+        bulk_id TEXT,
+        config_json JSONB DEFAULT '{}'::jsonb,
+        test_results_json JSONB DEFAULT '{}'::jsonb,
+        stats_json JSONB DEFAULT '{}'::jsonb,
+        scheduled_at TIMESTAMPTZ,
+        launched_at TIMESTAMPTZ,
+        completed_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP,
+        updated_at TIMESTAMPTZ DEFAULT CURRENT_TIMESTAMP
+      )
+    `);
+
     client.release();
     setTimeout(() => syncLocalUploadsToPostgres(), 1000);
   } catch (err) {
@@ -1091,8 +1112,19 @@ async function runDispatchWorker() {
       let logType = 'SUCCESS';
       let payload = null;
 
+      // Validade em horas (Disparo Rápido): expira se passar do prazo antes de sair da fila
+      if (job.expiresAt && Date.now() > Number(job.expiresAt)) {
+        logType = 'ERROR';
+        payload = {
+          messages: [{
+            messageId: `exp_${Date.now()}`,
+            status: { groupName: 'EXPIRED', name: 'VALIDITY_PERIOD_EXPIRED', description: 'Expirado fora do prazo de validade configurado.' }
+          }]
+        };
+      } else {
       try {
         const infobipPayload = {
+          ...(job.bulkId ? { bulkId: String(job.bulkId) } : {}),
           messages: [
             {
               from: senderNumber,
@@ -1126,6 +1158,7 @@ async function runDispatchWorker() {
       } catch (sendErr) {
         logType = 'ERROR';
         payload = { error: sendErr.message };
+      }
       }
 
       const campaignId = job.campaignId || job.campaign_id || null;
@@ -3518,6 +3551,277 @@ const server = http.createServer(async (req, res) => {
       return sendJson({ success: true, count: stringifiedItems.length });
     } catch (err) {
       return sendError(err.message, 500);
+    }
+  }
+
+  // -------------------------------------------------------------
+  // 5B. ENDPOINTS DISPARO RÁPIDO (7 ETAPAS - API OFICIAL INFOBIP + REDIS)
+  // -------------------------------------------------------------
+  if (pathname === '/api/quick-dispatches' && req.method === 'GET') {
+    try {
+      authenticateToken(req);
+      if (!isPostgresConnected) return sendJson({ success: true, items: [] });
+      const { rows } = await pgPool.query(
+        `SELECT * FROM quick_dispatches ORDER BY updated_at DESC LIMIT 50`
+      );
+      return sendJson({ success: true, items: rows });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  if (pathname === '/api/quick-dispatches' && req.method === 'POST') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const title = String(body.title || 'Novo Disparo Rápido').trim();
+      const submissionId = body.submissionId ? parseInt(String(body.submissionId), 10) : null;
+      const configJson = body.config && typeof body.config === 'object' ? body.config : {};
+
+      if (!isPostgresConnected) {
+        return sendJson({
+          success: true,
+          item: {
+            id: Date.now(),
+            title,
+            submission_id: submissionId,
+            status: 'CONFIGURING',
+            current_step: 1,
+            config_json: configJson,
+            test_results_json: {},
+            stats_json: {}
+          }
+        }, 201);
+      }
+
+      const { rows } = await pgPool.query(
+        `INSERT INTO quick_dispatches (user_id, created_by, submission_id, title, status, current_step, config_json)
+         VALUES ($1, $2, $3, $4, 'CONFIGURING', $5, $6::jsonb)
+         RETURNING *`,
+        [currentUser?.id || null, currentUser?.name || 'Operador', submissionId, title, Number(body.currentStep) || 1, JSON.stringify(configJson)]
+      );
+      return sendJson({ success: true, item: rows[0] }, 201);
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  if (/^\/api\/quick-dispatches\/\d+$/.test(pathname) && req.method === 'PUT') {
+    try {
+      authenticateToken(req);
+      const id = parseInt(pathname.split('/').pop(), 10);
+      const body = await parseJsonBody(req);
+      if (!isPostgresConnected) return sendJson({ success: true, id });
+
+      const updates = [];
+      const vals = [];
+      let idx = 1;
+      if (body.title !== undefined) { updates.push(`title = $${idx++}`); vals.push(String(body.title)); }
+      if (body.status !== undefined) { updates.push(`status = $${idx++}`); vals.push(String(body.status)); }
+      if (body.currentStep !== undefined) { updates.push(`current_step = $${idx++}`); vals.push(Number(body.currentStep) || 1); }
+      if (body.config !== undefined) { updates.push(`config_json = $${idx++}::jsonb`); vals.push(JSON.stringify(body.config)); }
+      if (body.testResults !== undefined) { updates.push(`test_results_json = $${idx++}::jsonb`); vals.push(JSON.stringify(body.testResults)); }
+      if (body.stats !== undefined) { updates.push(`stats_json = $${idx++}::jsonb`); vals.push(JSON.stringify(body.stats)); }
+      updates.push('updated_at = CURRENT_TIMESTAMP');
+      vals.push(id);
+
+      const { rows } = await pgPool.query(
+        `UPDATE quick_dispatches SET ${updates.join(', ')} WHERE id = $${idx} RETURNING *`,
+        vals
+      );
+      if (!rows[0]) return sendError('Disparo rápido não encontrado.', 404);
+      return sendJson({ success: true, item: rows[0] });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  if (/^\/api\/quick-dispatches\/\d+$/.test(pathname) && req.method === 'DELETE') {
+    try {
+      authenticateToken(req);
+      const id = parseInt(pathname.split('/').pop(), 10);
+      if (isPostgresConnected) {
+        await pgPool.query('DELETE FROM quick_dispatches WHERE id = $1', [id]);
+      }
+      return sendJson({ success: true });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  // Etapa 6: Enviar mensagem de teste real via API oficial Infobip
+  if (pathname === '/api/quick-dispatches/send-test' && req.method === 'POST') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const sender = String(body.sender || '').replace(/\D/g, '');
+      const templateName = String(body.templateName || '').trim();
+      const language = String(body.language || 'pt_BR').trim();
+      const testNumbers = Array.isArray(body.testNumbers) ? body.testNumbers : [];
+      const templateData = body.templateData && typeof body.templateData === 'object' ? body.templateData : { body: { placeholders: [] } };
+
+      if (!sender || !templateName || testNumbers.length === 0) {
+        return sendError('Remetente, template e ao menos um número de teste são obrigatórios.', 400);
+      }
+
+      const results = [];
+      for (const rawNum of testNumbers) {
+        let to = String(rawNum || '').replace(/\D/g, '');
+        if (!to) continue;
+        if (to.length === 10 || to.length === 11) to = '55' + to;
+
+        const infobipPayload = {
+          messages: [{
+            from: sender,
+            to,
+            content: {
+              templateName,
+              templateData,
+              language
+            }
+          }]
+        };
+
+        try {
+          const resSend = await postJson(INFOBIP_BASE_URL, '/whatsapp/1/message/template', INFOBIP_API_KEY, infobipPayload);
+          const firstMsg = resSend?.messages?.[0];
+          const statusGroup = firstMsg?.status?.groupName || '';
+          const statusName = firstMsg?.status?.name || '';
+          const errText = resSend?.requestError?.serviceException?.text || firstMsg?.error?.description || '';
+          const isErr = (resSend?.statusCode >= 400) || statusGroup === 'REJECTED' || statusGroup === 'UNDELIVERABLE' || Boolean(resSend?.requestError);
+
+          results.push({
+            to,
+            ok: !isErr,
+            messageId: firstMsg?.messageId || null,
+            status: isErr ? 'FAILED' : (statusName === 'DELIVERED_TO_HANDSET' ? 'DELIVERED' : 'SENT'),
+            statusDescription: firstMsg?.status?.description || errText || statusName || 'Enviado',
+            sentAt: new Date().toISOString(),
+            error: isErr ? (errText || firstMsg?.status?.description || `HTTP ${resSend?.statusCode}`) : null
+          });
+        } catch (sendErr) {
+          results.push({
+            to,
+            ok: false,
+            messageId: null,
+            status: 'FAILED',
+            sentAt: new Date().toISOString(),
+            error: sendErr.message
+          });
+        }
+      }
+
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'QUICK_DISPATCH_TEST', 'quick_dispatches', {
+        templateName,
+        sender,
+        count: results.length
+      }, clientIp).catch(() => {});
+
+      return sendJson({ success: true, results });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  // Etapa 6: Consultar DLR (entrega real) dos messageIds de teste na Infobip
+  if (pathname === '/api/quick-dispatches/test-status' && req.method === 'POST') {
+    try {
+      authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const messageIds = Array.isArray(body.messageIds) ? body.messageIds.filter(Boolean) : [];
+      if (messageIds.length === 0) return sendJson({ success: true, statuses: {} });
+
+      const statuses = {};
+      await Promise.all(messageIds.slice(0, 20).map(async (mId) => {
+        try {
+          const logRes = await getJson(INFOBIP_BASE_URL, `/whatsapp/1/logs?messageId=${encodeURIComponent(mId)}`, INFOBIP_API_KEY);
+          const entry = Array.isArray(logRes?.results) ? logRes.results[0] : null;
+          if (entry) {
+            const group = entry.status?.groupName || '';
+            const name = entry.status?.name || '';
+            statuses[mId] = {
+              status: (group === 'DELIVERED' || name === 'DELIVERED_TO_HANDSET' || name === 'SEEN') ? 'DELIVERED' : (group === 'REJECTED' || group === 'UNDELIVERABLE' ? 'FAILED' : 'SENT'),
+              rawStatus: name || group,
+              description: entry.status?.description || '',
+              doneAt: entry.doneAt || entry.sentAt || new Date().toISOString()
+            };
+          }
+        } catch {}
+      }));
+
+      return sendJson({ success: true, statuses });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
+  // Etapa 7: Disparar Campanha do Disparo Rápido via Fila Redis + bulkId + validityPeriod
+  if (pathname === '/api/quick-dispatches/launch' && req.method === 'POST') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const dispatchId = body.dispatchId ? parseInt(String(body.dispatchId), 10) : null;
+      const campaignName = String(body.campaignName || `DisparoRapido_${Date.now()}`).trim();
+      const listName = String(body.listName || 'Lista_Disparo_Rapido').trim();
+      const validityHours = Math.min(24, Math.max(1, Number(body.validityHours) || 1));
+      const messages = Array.isArray(body.messages) ? body.messages : [];
+
+      if (messages.length === 0) {
+        return sendError('Nenhuma mensagem preparada para envio.', 400);
+      }
+      if (!isRedisConnected) {
+        return sendError('Fila Redis desconectada. Verifique o serviço Redis antes de disparar.', 503);
+      }
+
+      const bulkId = `qd_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+      const expiresAt = Date.now() + validityHours * 60 * 60 * 1000;
+
+      const stringifiedItems = messages.map(msg => JSON.stringify({
+        ...msg,
+        bulkId,
+        expiresAt,
+        campaignId: bulkId,
+        campaignName,
+        listName,
+        user_id: currentUser?.id || null,
+        _apiKey: INFOBIP_API_KEY,
+        _baseUrl: INFOBIP_BASE_URL
+      }));
+
+      // Empurra em lotes de 1000 no Redis para máxima velocidade sem estourar memória
+      for (let i = 0; i < stringifiedItems.length; i += 1000) {
+        await redisClient.rPush('dispatch_queue', stringifiedItems.slice(i, i + 1000));
+      }
+      await redisClient.set('dispatch_paused', 'false');
+      startWorkerIfNeeded();
+
+      if (isPostgresConnected && dispatchId) {
+        await pgPool.query(
+          `UPDATE quick_dispatches
+           SET status = 'DISPATCHING', bulk_id = $1, launched_at = CURRENT_TIMESTAMP,
+               stats_json = $2::jsonb, updated_at = CURRENT_TIMESTAMP
+           WHERE id = $3`,
+          [bulkId, JSON.stringify({ totalQueued: messages.length, validityHours, expiresAt }), dispatchId]
+        ).catch(() => {});
+      }
+
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'QUICK_DISPATCH_LAUNCH', 'quick_dispatches', {
+        dispatchId,
+        bulkId,
+        campaignName,
+        totalQueued: messages.length,
+        validityHours
+      }, clientIp).catch(() => {});
+
+      return sendJson({
+        success: true,
+        bulkId,
+        queuedCount: messages.length,
+        validityHours,
+        expiresAt
+      });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
     }
   }
 

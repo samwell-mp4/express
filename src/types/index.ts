@@ -130,6 +130,7 @@ export interface InfobipQueueMessage {
 }
 
 export type AppTab = 
+    | 'quick-dispatch'
     | 'registry' 
     | 'embedded-signup'
     | 'dispatch' 
