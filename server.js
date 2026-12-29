@@ -207,7 +207,7 @@ if (!fs.existsSync(UPLOADS_DIR)) {
 
 // Infobip Credenciais
 const INFOBIP_BASE_URL = process.env.INFOBIP_BASE_URL || '9kn66r.api-us.infobip.com';
-const INFOBIP_API_KEY = process.env.INFOBIP_API_KEY || 'a20edbf816d727811c324791316af20b-56e251b9-66f6-4f75-b461-e9006d123473';
+const INFOBIP_API_KEY = process.env.INFOBIP_API_KEY || '6ec9c19b8efb23523eedcf6c7dbea5c9-dfc7fa07-4398-465b-b6b2-d6f72f32428d';
 
 // Sanitização de host da Infobip para prevenção estrita de SSRF (Server-Side Request Forgery)
 function sanitizeInfobipHost(host) {
