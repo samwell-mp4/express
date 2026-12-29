@@ -1057,206 +1057,256 @@ async function runDispatchWorker() {
         break;
       }
 
-      const itemStr = await redisClient.lPop('dispatch_queue');
-      if (!itemStr) {
+      // Alta velocidade: puxa até 50 mensagens por lote do Redis para envio em batch na Infobip
+      const BATCH_SIZE = 50;
+      const rawBatch = [];
+      for (let b = 0; b < BATCH_SIZE; b++) {
+        const itemStr = await redisClient.lPop('dispatch_queue');
+        if (!itemStr) break;
+        rawBatch.push(itemStr);
+      }
+      if (rawBatch.length === 0) {
         break;
       }
 
-      let job;
-      try {
-        job = JSON.parse(itemStr);
-      } catch (err) {
-        console.warn('[Worker] Item inválido descartado da fila:', itemStr);
-        continue;
-      }
-
-      // Checa se a CAMPANHA individual deste job está pausada
-      const jobCampaignId = job.campaignId || job.campaign_id;
-      const jobCampaignName = job.campaignName || job.campaign_name;
-      let isCampaignPaused = false;
-      try {
-        if (jobCampaignId && await redisClient.sIsMember('paused_campaigns', String(jobCampaignId))) {
-          isCampaignPaused = true;
-        } else if (jobCampaignName && await redisClient.sIsMember('paused_campaigns', String(jobCampaignName))) {
-          isCampaignPaused = true;
+      const activeJobs = [];
+      for (const itemStr of rawBatch) {
+        let job;
+        try {
+          job = JSON.parse(itemStr);
+        } catch {
+          console.warn('[Worker] Item inválido descartado da fila:', itemStr);
+          continue;
         }
-      } catch {}
 
-      if (isCampaignPaused) {
-        // Enfileira na fila reservada da campanha pausada para manter a integridade sem travar as outras
-        const pausedKey = `dispatch_queue_paused:${jobCampaignId || jobCampaignName}`;
-        await redisClient.rPush(pausedKey, itemStr);
+        const jobCampaignId = job.campaignId || job.campaign_id;
+        const jobCampaignName = job.campaignName || job.campaign_name;
+        let isCampaignPaused = false;
+        try {
+          if (jobCampaignId && await redisClient.sIsMember('paused_campaigns', String(jobCampaignId))) {
+            isCampaignPaused = true;
+          } else if (jobCampaignName && await redisClient.sIsMember('paused_campaigns', String(jobCampaignName))) {
+            isCampaignPaused = true;
+          }
+        } catch {}
+
+        if (isCampaignPaused) {
+          const pausedKey = `dispatch_queue_paused:${jobCampaignId || jobCampaignName}`;
+          await redisClient.rPush(pausedKey, itemStr);
+          continue;
+        }
+
+        // Safeguard de botões para templates como final_0708 (evita erro 7008 Meta)
+        const tplName = job.content?.templateName || 'template';
+        if (tplName.includes('final_0708') && job.content?.templateData) {
+          if (!job.content.templateData.buttons || job.content.templateData.buttons.length === 0) {
+            job.content.templateData.buttons = [{ type: 'QUICK_REPLY', parameter: 'Não Reconheço' }];
+          }
+        }
+
+        activeJobs.push(job);
+      }
+
+      if (activeJobs.length === 0) {
         continue;
       }
 
-      // Utiliza credencial server-side obrigatória
       const apiKey = INFOBIP_API_KEY;
       const baseUrl = INFOBIP_BASE_URL;
-      const targetNumber = job.to;
-      const senderNumber = job.from;
-      const templateName = job.content?.templateName || 'template';
+      const nowMs = Date.now();
+      const startTime = new Date(nowMs).toISOString();
 
-      // Safeguard de botões para templates como final_0708 (evita erro 7008 Meta)
-      if (templateName.includes('final_0708') && job.content?.templateData) {
-        if (!job.content.templateData.buttons || job.content.templateData.buttons.length === 0) {
-          job.content.templateData.buttons = [
-            {
-              type: 'QUICK_REPLY',
-              parameter: 'Não Reconheço'
-            }
-          ];
+      // Separa expirados (fora da validade configurada) dos prontos para envio em lote
+      const expiredJobs = [];
+      const readyByBulk = new Map();
+      for (const job of activeJobs) {
+        if (job.expiresAt && nowMs > Number(job.expiresAt)) {
+          expiredJobs.push(job);
+        } else {
+          const bKey = job.bulkId ? String(job.bulkId) : '__default__';
+          if (!readyByBulk.has(bKey)) readyByBulk.set(bKey, []);
+          readyByBulk.get(bKey).push(job);
         }
       }
 
-      const startTime = new Date().toISOString();
-      let logType = 'SUCCESS';
-      let payload = null;
+      const recordsToPersist = [];
 
-      // Validade em horas (Disparo Rápido): expira se passar do prazo antes de sair da fila
-      if (job.expiresAt && Date.now() > Number(job.expiresAt)) {
-        logType = 'ERROR';
-        payload = {
-          messages: [{
-            messageId: `exp_${Date.now()}`,
-            status: { groupName: 'EXPIRED', name: 'VALIDITY_PERIOD_EXPIRED', description: 'Expirado fora do prazo de validade configurado.' }
-          }]
-        };
-      } else {
-      try {
+      // Processa expirados
+      for (const job of expiredJobs) {
+        const expId = `exp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+        recordsToPersist.push({
+          job,
+          logRecord: {
+            id: `disp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
+            campaign_id: job.campaignId || job.campaign_id || null,
+            transmission_id: expId,
+            campaign_name: job.campaignName || job.campaign_name || 'Campanha_Padrao',
+            list_name: job.listName || 'Lista_Contatos',
+            timestamp: startTime,
+            recipient: job.to,
+            waba: job.from,
+            message: job.content?.templateName || 'template',
+            log_type: 'ERROR',
+            status: 'FAILED',
+            delivery_status: 'VALIDITY_PERIOD_EXPIRED',
+            done_at: null,
+            media_url: job.content?.templateData?.header?.mediaUrl || job.mediaUrl || '',
+            header_type: job.content?.templateData?.header?.type || job.headerType || 'NONE',
+            payload: { expired: true, expiresAt: job.expiresAt }
+          }
+        });
+      }
+
+      // Envia cada grupo de bulkId em UM ÚNICO POST /whatsapp/1/message/template (até 50 msgs por request!)
+      for (const [bKey, groupJobs] of readyByBulk.entries()) {
         const infobipPayload = {
-          ...(job.bulkId ? { bulkId: String(job.bulkId) } : {}),
-          messages: [
-            {
-              from: senderNumber,
-              to: targetNumber,
-              content: job.content
-            }
-          ]
+          ...(bKey !== '__default__' ? { bulkId: bKey } : {}),
+          messages: groupJobs.map(j => ({
+            from: j.from,
+            to: j.to,
+            content: j.content
+          }))
         };
 
-        const res = await postJson(baseUrl, '/whatsapp/1/message/template', apiKey, infobipPayload);
-        payload = res;
-
-        const firstMsg = res?.messages?.[0];
-        const statusGroup = firstMsg?.status?.groupName;
-        const statusName = firstMsg?.status?.name;
-        const msgError = firstMsg?.error || res?.error;
-        const hasRealErrorId = msgError?.id !== undefined && msgError?.id !== null && Number(msgError.id) > 0;
-        const hasRealErrorDesc = msgError?.description && !msgError.description.toLowerCase().includes('no error');
-
-        if (
-          res?.statusCode >= 400 ||
-          statusGroup === 'REJECTED' || 
-          statusGroup === 'UNDELIVERABLE' || 
-          res?.requestError ||
-          hasRealErrorId ||
-          hasRealErrorDesc ||
-          res?.errorMessage
-        ) {
-          logType = 'ERROR';
-        }
-      } catch (sendErr) {
-        logType = 'ERROR';
-        payload = { error: sendErr.message };
-      }
-      }
-
-      const campaignId = job.campaignId || job.campaign_id || null;
-      const campaignName = job.campaignName || job.campaign_name || 'Campanha_Padrao';
-      const listName = job.listName || 'Lista_Contatos';
-      const firstMsg = payload?.messages?.[0];
-      const messageId = firstMsg?.messageId || `tx_${Date.now()}`;
-      const statusGroup = firstMsg?.status?.groupName;
-      const statusName = firstMsg?.status?.name;
-      const errorId = (firstMsg?.error?.id !== undefined && firstMsg?.error?.id !== null) ? Number(firstMsg.error.id) : null;
-      const errorDesc = firstMsg?.error?.description || firstMsg?.status?.description || '';
-
-      let initialStatus = 'SENT';
-      if (logType === 'ERROR' || statusGroup === 'REJECTED' || statusGroup === 'UNDELIVERABLE' || (errorId && errorId > 0)) {
-        initialStatus = 'FAILED';
-      } else if (statusName === 'DELIVERED_TO_HANDSET' || firstMsg?.status?.id === 5) {
-        initialStatus = 'DELIVERED';
-      } else {
-        initialStatus = 'SENT';
-      }
-
-      let deliveryStatus = statusName || statusGroup || 'PENDING_ENROUTE';
-      if (errorId === 7008 || String(errorDesc).includes('7008') || String(errorDesc).includes('match template parameters')) {
-        deliveryStatus = 'FALHA_PARAMETROS_7008 (Erro de parâmetros Meta)';
-        initialStatus = 'FAILED';
-      }
-
-      const logRecord = {
-        id: `disp_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`,
-        campaign_id: campaignId,
-        transmission_id: messageId,
-        campaign_name: campaignName,
-        list_name: listName,
-        timestamp: startTime,
-        recipient: targetNumber,
-        waba: senderNumber,
-        message: templateName,
-        log_type: logType,
-        status: initialStatus,
-        delivery_status: deliveryStatus,
-        done_at: initialStatus === 'DELIVERED' ? new Date().toISOString() : null,
-        media_url: job.content?.templateData?.header?.mediaUrl || job.mediaUrl || '',
-        header_type: job.content?.templateData?.header?.type || job.headerType || 'NONE',
-        payload: payload
-      };
-
-      // Gravação do log no Redis (Capacidade expandida para 20.000 mensagens e indexação por ID)
-      try {
-        await redisClient.lPush('dispatch_logs', JSON.stringify(logRecord));
-        await redisClient.lTrim('dispatch_logs', 0, 19999);
-        await redisClient.incr('dispatch_processed');
-
-        // Indexação de alta confiabilidade por ID da mensagem e por campanha
-        if (messageId && !messageId.startsWith('tx_')) {
-          await redisClient.hSet('dispatch_records_map', messageId, JSON.stringify(logRecord));
-        }
-        if (campaignId) {
-          await redisClient.sAdd(`campaign_message_ids:${campaignId}`, messageId);
-        }
-      } catch (logErr) {
-        console.warn('[Worker] Erro ao gravar log no Redis:', logErr);
-      }
-
-      // Persistência no PostgreSQL
-      if (isPostgresConnected) {
+        let batchRes = null;
+        let batchError = null;
         try {
-          await pgPool.query(
-            `INSERT INTO dispatch_records (transmission_id, campaign_id, campaign_name, list_name, log_type, delivery_status, waba, recipient, message, payload, user_id)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-            [
-              logRecord.transmission_id,
-              campaignId,
-              campaignName,
-              listName,
-              logRecord.log_type,
-              logRecord.delivery_status,
-              logRecord.waba,
-              logRecord.recipient,
-              logRecord.message,
-              JSON.stringify(payload),
-              job.user_id || null
-            ]
-          );
-        } catch (dbErr) {
-          console.warn('[Worker] Erro ao persistir log no Postgres:', dbErr.message);
+          batchRes = await postJson(baseUrl, '/whatsapp/1/message/template', apiKey, infobipPayload);
+        } catch (sendErr) {
+          batchError = sendErr.message;
+        }
+
+        const returnedMsgs = Array.isArray(batchRes?.messages) ? batchRes.messages : [];
+        const isWholeBatchHttpError = Boolean(batchError) || (batchRes?.statusCode >= 400) || Boolean(batchRes?.requestError);
+        const wholeBatchErrText = batchError || batchRes?.requestError?.serviceException?.text || batchRes?.errorMessage || (batchRes?.statusCode >= 400 ? `HTTP ${batchRes.statusCode}` : '');
+
+        for (let idx = 0; idx < groupJobs.length; idx++) {
+          const job = groupJobs[idx];
+          const msgRes = returnedMsgs[idx] || null;
+          const messageId = msgRes?.messageId || `tx_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`;
+          const statusGroup = msgRes?.status?.groupName;
+          const statusName = msgRes?.status?.name;
+          const msgError = msgRes?.error || batchRes?.error;
+          const errorId = (msgError?.id !== undefined && msgError?.id !== null) ? Number(msgError.id) : null;
+          const errorDesc = msgError?.description || msgRes?.status?.description || wholeBatchErrText || '';
+          const hasRealErrorId = errorId !== null && errorId > 0;
+          const hasRealErrorDesc = errorDesc && !errorDesc.toLowerCase().includes('no error') && isWholeBatchHttpError;
+
+          let logType = 'SUCCESS';
+          if (
+            isWholeBatchHttpError ||
+            statusGroup === 'REJECTED' ||
+            statusGroup === 'UNDELIVERABLE' ||
+            hasRealErrorId ||
+            hasRealErrorDesc
+          ) {
+            logType = 'ERROR';
+          }
+
+          let initialStatus = 'SENT';
+          if (logType === 'ERROR' || statusGroup === 'REJECTED' || statusGroup === 'UNDELIVERABLE' || hasRealErrorId) {
+            initialStatus = 'FAILED';
+          } else if (statusName === 'DELIVERED_TO_HANDSET' || statusName === 'SEEN' || msgRes?.status?.id === 5) {
+            initialStatus = 'DELIVERED';
+          }
+
+          let deliveryStatus = statusName || statusGroup || (logType === 'ERROR' ? (wholeBatchErrText || 'SEND_ERROR') : 'PENDING_ENROUTE');
+          if (errorId === 7008 || String(errorDesc).includes('7008') || String(errorDesc).includes('match template parameters')) {
+            deliveryStatus = 'FALHA_PARAMETROS_7008 (Erro de parâmetros Meta)';
+            initialStatus = 'FAILED';
+            logType = 'ERROR';
+          }
+
+          recordsToPersist.push({
+            job,
+            logRecord: {
+              id: `disp_${Date.now()}_${idx}_${Math.random().toString(36).slice(2, 6)}`,
+              campaign_id: job.campaignId || job.campaign_id || null,
+              transmission_id: messageId,
+              campaign_name: job.campaignName || job.campaign_name || 'Campanha_Padrao',
+              list_name: job.listName || 'Lista_Contatos',
+              timestamp: startTime,
+              recipient: job.to,
+              waba: job.from,
+              message: job.content?.templateName || 'template',
+              log_type: logType,
+              status: initialStatus,
+              delivery_status: deliveryStatus,
+              done_at: initialStatus === 'DELIVERED' ? new Date().toISOString() : null,
+              media_url: job.content?.templateData?.header?.mediaUrl || job.mediaUrl || '',
+              header_type: job.content?.templateData?.header?.type || job.headerType || 'NONE',
+              payload: msgRes || batchRes || { error: wholeBatchErrText }
+            }
+          });
         }
       }
 
-      // Delay dinâmico de Rate Limit
-      let delaySec = 1.0;
+      // Gravação em lote no Redis (mantendo 100% dos messageIds indexados em dispatch_records_map)
+      if (recordsToPersist.length > 0) {
+        try {
+          const logStrings = recordsToPersist.map(r => JSON.stringify(r.logRecord));
+          await redisClient.lPush('dispatch_logs', logStrings);
+          await redisClient.lTrim('dispatch_logs', 0, 19999);
+          await redisClient.incrBy('dispatch_processed', recordsToPersist.length);
+
+          for (const { logRecord } of recordsToPersist) {
+            if (logRecord.transmission_id && !logRecord.transmission_id.startsWith('tx_') && !logRecord.transmission_id.startsWith('exp_')) {
+              await redisClient.hSet('dispatch_records_map', logRecord.transmission_id, JSON.stringify(logRecord));
+            }
+            if (logRecord.campaign_id) {
+              await redisClient.sAdd(`campaign_message_ids:${logRecord.campaign_id}`, logRecord.transmission_id);
+            }
+          }
+        } catch (logErr) {
+          console.warn('[Worker] Erro ao gravar lote de logs no Redis:', logErr.message);
+        }
+
+        // Persistência em lote no PostgreSQL (1 query multi-row por batch = ultra rápido e 100% confiável)
+        if (isPostgresConnected) {
+          try {
+            const values = [];
+            const placeholders = [];
+            let p = 1;
+            for (const { job, logRecord } of recordsToPersist) {
+              placeholders.push(`($${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++}, $${p++})`);
+              values.push(
+                logRecord.transmission_id,
+                logRecord.campaign_id,
+                logRecord.campaign_name,
+                logRecord.list_name,
+                logRecord.log_type,
+                logRecord.delivery_status,
+                logRecord.waba,
+                logRecord.recipient,
+                logRecord.message,
+                JSON.stringify(logRecord.payload),
+                job.user_id || null
+              );
+            }
+            await pgPool.query(
+              `INSERT INTO dispatch_records (transmission_id, campaign_id, campaign_name, list_name, log_type, delivery_status, waba, recipient, message, payload, user_id)
+               VALUES ${placeholders.join(', ')}`,
+              values
+            );
+          } catch (dbErr) {
+            console.warn('[Worker] Erro ao persistir lote no Postgres:', dbErr.message);
+          }
+        }
+      }
+
+      // Delay ultrarrápido entre lotes de 50 mensagens (150ms padrão; respeita rate_limit se usuário aumentar > 1s)
+      let delayMs = 150;
       try {
         const rateLimitStr = await redisClient.get('dispatch_rate_limit');
         if (rateLimitStr) {
-          delaySec = Math.max(0.1, parseFloat(rateLimitStr));
+          const parsed = parseFloat(rateLimitStr);
+          if (Number.isFinite(parsed) && parsed > 1.0) {
+            delayMs = Math.round(parsed * 1000);
+          }
         }
       } catch {}
 
-      await new Promise(r => setTimeout(r, Math.round(delaySec * 1000)));
+      await new Promise(r => setTimeout(r, delayMs));
     }
   } catch (err) {
     console.error('[Worker] Exceção durante o processamento:', err);
@@ -1950,32 +2000,36 @@ async function syncDeliveryReportsFromInfobip(options = {}) {
 
     let reports = [];
 
-    // 1. Consultar /messages-api/1/reports?limit=1000 (DLRs não consumidos em tempo real)
+    // 1. Consultar /whatsapp/1/reports e /whatsapp/1/logs (endpoints oficiais de WhatsApp!) + /messages-api/1/logs
     try {
-      const rRes = await getJson(baseUrl, '/messages-api/1/reports?limit=1000', apiKey);
-      if (rRes?.results && Array.isArray(rRes.results)) {
-        reports.push(...rRes.results);
-      }
+      const [waRep, waLog, msgLog] = await Promise.allSettled([
+        getJson(baseUrl, '/whatsapp/1/reports?limit=1000', apiKey),
+        getJson(baseUrl, `/whatsapp/1/logs?limit=${Math.min(1000, limit || 1000)}`, apiKey),
+        getJson(baseUrl, `/messages-api/1/logs?limit=${Math.min(1000, limit || 1000)}`, apiKey)
+      ]);
+      if (waRep.status === 'fulfilled' && Array.isArray(waRep.value?.results)) reports.push(...waRep.value.results);
+      if (waLog.status === 'fulfilled' && Array.isArray(waLog.value?.results)) reports.push(...waLog.value.results);
+      if (msgLog.status === 'fulfilled' && Array.isArray(msgLog.value?.results)) reports.push(...msgLog.value.results);
     } catch (e) {
-      console.warn('[SyncDLR] Erro ao consultar /messages-api/1/reports:', e.message);
+      console.warn('[SyncDLR] Erro ao consultar logs/reports gerais da Infobip:', e.message);
     }
 
-    // 2. Consultar /messages-api/1/logs?limit=1000 (puxa até 1000 logs recentes da Infobip em 1 request!)
-    try {
-      const lGeneralRes = await getJson(baseUrl, `/messages-api/1/logs?limit=${Math.min(1000, limit || 1000)}`, apiKey);
-      if (lGeneralRes?.results && Array.isArray(lGeneralRes.results)) {
-        reports.push(...lGeneralRes.results);
-      }
-    } catch (e) {
-      console.warn('[SyncDLR] Erro ao consultar /messages-api/1/logs gerais:', e.message);
+    // 2. Se campaignId/bulkId informado, consulta diretamente por bulkId em /whatsapp/1/logs (1 request traz até 1000 DLRs da campanha!)
+    if (campaignId) {
+      try {
+        const bRes = await getJson(baseUrl, `/whatsapp/1/logs?bulkId=${encodeURIComponent(campaignId)}&limit=1000`, apiKey);
+        if (bRes?.results && Array.isArray(bRes.results)) {
+          reports.push(...bRes.results);
+        }
+      } catch {}
     }
 
-    // 2.5 Se remetente informado (ou da campanha), consulta logs específicos desse remetente
+    // 2.5 Se remetente informado (ou da campanha), consulta logs específicos desse remetente em /whatsapp/1/logs
     if (senderNumber) {
       const cleanSender = String(senderNumber).replace(/\D/g, '');
       if (cleanSender) {
         try {
-          const sRes = await getJson(baseUrl, `/messages-api/1/logs?sender=${cleanSender}&limit=1000`, apiKey);
+          const sRes = await getJson(baseUrl, `/whatsapp/1/logs?from=${cleanSender}&limit=1000`, apiKey);
           if (sRes?.results && Array.isArray(sRes.results)) {
             reports.push(...sRes.results);
           }
@@ -2033,19 +2087,19 @@ async function syncDeliveryReportsFromInfobip(options = {}) {
       } catch {}
     }
 
-    // 4. Consultar /messages-api/1/logs em lotes usando estritamente os IDs únicos
+    // 4. Consultar /whatsapp/1/logs em lotes usando estritamente os IDs únicos
     if (trackedIds.size > 0) {
       const idArray = Array.from(trackedIds);
       for (let i = 0; i < idArray.length; i += 50) {
         const chunk = idArray.slice(i, i + 50);
         const q = chunk.map(id => `messageId=${encodeURIComponent(id)}`).join('&');
         try {
-          const lRes = await getJson(baseUrl, `/messages-api/1/logs?${q}`, apiKey);
+          const lRes = await getJson(baseUrl, `/whatsapp/1/logs?${q}`, apiKey);
           if (lRes?.results && Array.isArray(lRes.results)) {
             reports.push(...lRes.results);
           }
         } catch (e) {
-          console.warn('[SyncDLR] Erro ao consultar logs por messageId:', e.message);
+          console.warn('[SyncDLR] Erro ao consultar /whatsapp/1/logs por messageId:', e.message);
         }
       }
     }
@@ -2099,9 +2153,13 @@ async function syncDeliveryReportsFromInfobip(options = {}) {
             ? rep.error.groupName
             : null;
 
-          // REGRA DE OURO: Apenas DELIVERED_TO_HANDSET conta como ENTREGUE
+          // REGRA DE OURO: DELIVERED_TO_HANDSET / SEEN / statusGroup DELIVERED conta como ENTREGUE
           const isHandsetDelivered = (
-            statusName === 'DELIVERED_TO_HANDSET' || statusId === 5
+            statusName === 'DELIVERED_TO_HANDSET' ||
+            statusName === 'SEEN' ||
+            statusName === 'READ' ||
+            statusGroup === 'DELIVERED' ||
+            statusId === 5
           ) && !realErrorId;
 
           // DELIVERED_TO_OPERATOR é tratado como PENDENTE (em trânsito)
@@ -2173,7 +2231,8 @@ async function syncDeliveryReportsFromInfobip(options = {}) {
                 match.error_name = realErrorDesc ? (realErrorId ? `${realErrorDesc} (code ${realErrorId})` : realErrorDesc) : (statusName || 'UNDELIVERABLE_NOT_DELIVERED');
                 changed = true;
               }
-            } else {
+            } else if (match.status !== 'DELIVERED') {
+              // NUNCA rebaixa um registro já DELIVERED de volta para SENT/PENDING!
               const pendStatus = isOperatorDelivered ? 'DELIVERED_TO_OPERATOR' : (statusName || 'PENDING_WAITING_DELIVERY');
               if (match.delivery_status !== pendStatus || match.status !== 'SENT') {
                 match.status = 'SENT';
@@ -2199,14 +2258,24 @@ async function syncDeliveryReportsFromInfobip(options = {}) {
           }
         }
 
-        // SWAP ATÔMICO NO REDIS: NUNCA deixa a lista vazia ou em estado intermediário!
+        // Atualização in-place segura (sem RENAME destrutivo que apagava mensagens novas do Worker!)
         if (updatedCount > 0 && parsedLogs.length > 0) {
-          const swapKey = `dispatch_logs_swap_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-          const stringified = parsedLogs.map(l => JSON.stringify(l));
-          for (let i = stringified.length - 1; i >= 0; i--) {
-            await redisClient.rPush(swapKey, stringified[i]);
+          const updatedById = new Map();
+          for (const l of parsedLogs) {
+            if (l.transmission_id) updatedById.set(l.transmission_id, l);
           }
-          await redisClient.rename(swapKey, 'dispatch_logs');
+          const freshRaw = await redisClient.lRange('dispatch_logs', 0, 19999);
+          for (let i = 0; i < freshRaw.length; i++) {
+            try {
+              const cur = JSON.parse(freshRaw[i]);
+              const upd = cur?.transmission_id ? updatedById.get(cur.transmission_id) : null;
+              if (upd && (upd.status !== cur.status || upd.delivery_status !== cur.delivery_status)) {
+                // Garante monotonicidade: nunca rebaixa DELIVERED
+                if (cur.status === 'DELIVERED' && upd.status !== 'DELIVERED') continue;
+                await redisClient.lSet('dispatch_logs', i, JSON.stringify(upd));
+              }
+            } catch {}
+          }
         }
       } catch (err) {
         console.warn('[SyncDLR] Erro ao sincronizar logs no Redis:', err.message);
