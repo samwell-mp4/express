@@ -87,21 +87,31 @@ function formatPhoneBR(raw?: string): string {
     return d ? `+${d}` : 'Sem número';
 }
 
+function getContactPhone(contact?: ParsedContact): string {
+    if (!contact) return '';
+    return String(contact.telefone || (contact as any).phone || '').trim();
+}
+
+function getContactName(contact?: ParsedContact): string {
+    if (!contact) return '';
+    return String(contact.nome || (contact as any).name || '').trim();
+}
+
 function interpolateTemplateVar(pattern: string, contact?: ParsedContact): string {
     if (!pattern) return '';
     if (!contact) return pattern;
     return pattern.replace(/\{([^}]+)\}/g, (full, colName) => {
         const key = String(colName || '').trim();
-        if (key.toLowerCase() === 'nome' || key.toLowerCase() === 'name') {
-            return contact.name || contact.rawRow?.[key] || full;
+        const lower = key.toLowerCase();
+        if (lower === 'nome' || lower === 'name' || lower === 'nome_lead') {
+            return getContactName(contact) || contact[key] || full;
         }
-        if (key.toLowerCase() === 'telefone' || key.toLowerCase() === 'phone') {
-            return contact.phone || full;
+        if (lower === 'telefone' || lower === 'phone' || lower === 'numero' || lower === 'whatsapp') {
+            return getContactPhone(contact) || contact[key] || full;
         }
-        const raw = contact.rawRow || {};
-        if (raw[key] !== undefined && raw[key] !== '') return String(raw[key]);
-        const foundKey = Object.keys(raw).find(k => k.toLowerCase() === key.toLowerCase());
-        if (foundKey && raw[foundKey] !== undefined && raw[foundKey] !== '') return String(raw[foundKey]);
+        if (contact[key] !== undefined && contact[key] !== '') return String(contact[key]);
+        const foundKey = Object.keys(contact).find(k => k.toLowerCase() === lower);
+        if (foundKey && contact[foundKey] !== undefined && contact[foundKey] !== '') return String(contact[foundKey]);
         return '';
     });
 }
@@ -142,6 +152,12 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
     const [headers, setHeaders] = useState<string[]>([]);
     const [listStats, setListStats] = useState({ total: 0, valid: 0, invalid: 0, duplicates: 0, unsubscribed: 0 });
     const [isParsingFile, setIsParsingFile] = useState<boolean>(false);
+    const [infobipListSync, setInfobipListSync] = useState<{
+        status: 'IDLE' | 'SYNCING' | 'SYNCED' | 'ERROR';
+        tag?: string;
+        syncedCount?: number;
+        error?: string;
+    }>({ status: 'IDLE' });
     const fileInputRef = useRef<HTMLInputElement>(null);
 
     // Step 3: Validity
@@ -185,25 +201,77 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
 
     // Initial data load
     useEffect(() => {
-        loadInitialData();
+        const cached = templateService.getCached();
+        if (cached.templates && cached.templates.length > 0) {
+            setAllTemplates(cached.templates);
+        }
+        loadInitialData(false);
     }, []);
 
-    const loadInitialData = async () => {
+    const loadInitialData = async (forceRefresh = false) => {
         setIsLoadingTemplates(true);
         try {
-            const [tplRes, senderRes, subs] = await Promise.all([
-                templateService.fetchAll(false),
+            const [tplResult, senderResult, subsResult] = await Promise.allSettled([
+                templateService.fetchRecentTemplates('2026-09-21T00:00:00Z', forceRefresh),
                 api.getWhatsAppSenders(),
-                clientSubmissionStorage.getAll()
+                clientSubmissionStorage.getSubmissions()
             ]);
-            setAllTemplates(tplRes.templates || []);
-            setActiveSenders(senderRes.senders || []);
-            setSubmissions(subs || []);
+
+            if (tplResult.status === 'fulfilled' && tplResult.value?.templates) {
+                setAllTemplates(tplResult.value.templates);
+            }
+            if (senderResult.status === 'fulfilled' && Array.isArray(senderResult.value?.senders)) {
+                setActiveSenders(senderResult.value.senders);
+            }
+            if (subsResult.status === 'fulfilled' && Array.isArray(subsResult.value)) {
+                setSubmissions(subsResult.value);
+            }
             setHostedMedia(mediaStorage.getAllMedia());
         } catch (err) {
             console.warn('[QuickDispatch] Erro ao carregar dados iniciais:', err);
         } finally {
             setIsLoadingTemplates(false);
+        }
+    };
+
+    const syncListToInfobip = async (targetListName: string, targetContacts: ParsedContact[]) => {
+        if (!targetContacts || targetContacts.length === 0) return;
+        setInfobipListSync({ status: 'SYNCING' });
+        try {
+            const token = getStoredAuthToken();
+            const res = await fetch('/api/quick-dispatches/sync-list-infobip', {
+                method: 'POST',
+                headers: {
+                    'Content-Type': 'application/json',
+                    ...(token ? { 'Authorization': `Bearer ${token}` } : {})
+                },
+                body: JSON.stringify({
+                    listName: targetListName || 'lista_disparo',
+                    contacts: targetContacts.map(c => ({
+                        telefone: getContactPhone(c),
+                        nome: getContactName(c)
+                    }))
+                })
+            });
+            const data = await res.json().catch(() => ({}));
+            if (res.ok && data.success) {
+                setInfobipListSync({
+                    status: 'SYNCED',
+                    tag: data.tag,
+                    syncedCount: data.syncedCount
+                });
+                showToast(`✓ ${Number(data.syncedCount || 0).toLocaleString('pt-BR')} contatos enviados para a Infobip (Tag: ${data.tag})`);
+            } else {
+                setInfobipListSync({
+                    status: 'ERROR',
+                    error: data.error || `HTTP ${res.status}`
+                });
+            }
+        } catch (err: any) {
+            setInfobipListSync({
+                status: 'ERROR',
+                error: err.message
+            });
         }
     };
 
@@ -333,8 +401,10 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
         const sub = submissions.find(s => String(s.id) === subId);
         if (!sub) return;
         setSelectedSubmission(sub);
-        setDispatchTitle(`${sub.clientName || 'Cliente'} - ${sub.campaignTitle || sub.fileName || 'Disparo'}`);
-        setListName(sub.fileName || `Lista_${sub.clientName || 'Cliente'}`);
+        const cName = sub.client_name || sub.profile_name || 'Cliente';
+        const fName = sub.fileName || sub.campaign_name || `Lista_${cName}`;
+        setDispatchTitle(`${cName} - ${sub.campaign_name || fName}`);
+        setListName(fName);
         const subContacts = Array.isArray(sub.contacts) ? sub.contacts : [];
         setContacts(subContacts);
         setHeaders(Array.isArray(sub.headers) ? sub.headers : []);
@@ -345,13 +415,18 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
             duplicates: 0,
             unsubscribed: 0
         });
-        if (sub.mediaUrl) {
-            setUnifiedContent(prev => ({ ...prev, mediaUrl: sub.mediaUrl || prev.mediaUrl }));
+        const firstMedia = sub.media_url || sub.ads?.[0]?.media_url || '';
+        const firstLink = sub.button_link || sub.ads?.[0]?.button_link || '';
+        if (firstMedia) {
+            setUnifiedContent(prev => ({ ...prev, mediaUrl: firstMedia }));
         }
-        if (sub.targetUrl) {
-            setUnifiedContent(prev => ({ ...prev, buttonUrlParam: sub.targetUrl || prev.buttonUrlParam }));
+        if (firstLink) {
+            setUnifiedContent(prev => ({ ...prev, buttonUrlParam: firstLink }));
         }
-        showToast(`Solicitação de "${sub.clientName || 'Cliente'}" carregada com ${subContacts.length.toLocaleString('pt-BR')} contatos!`);
+        showToast(`Solicitação de "${cName}" carregada com ${subContacts.length.toLocaleString('pt-BR')} contatos!`);
+        if (subContacts.length > 0) {
+            syncListToInfobip(fName, subContacts);
+        }
     };
 
     // Upload CSV / XLSX in Step 2
@@ -364,10 +439,10 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
             setListName(file.name);
             setContacts(analysis.contacts);
             setHeaders(analysis.headers || []);
-            const totalRows = analysis.totalRows || analysis.contacts.length;
-            const validCount = analysis.contacts.length;
-            const invalidCount = Math.max(0, (analysis.invalidPhones || 0));
-            const dupCount = Math.max(0, totalRows - validCount - invalidCount);
+            const totalRows = analysis.stats?.totalRows ?? analysis.totalRows ?? analysis.contacts.length;
+            const validCount = analysis.stats?.validCount ?? analysis.validCount ?? analysis.contacts.length;
+            const invalidCount = analysis.stats?.invalidCount ?? analysis.invalidCount ?? 0;
+            const dupCount = analysis.stats?.duplicateCount ?? analysis.duplicateCount ?? 0;
             setListStats({
                 total: totalRows,
                 valid: validCount,
@@ -380,6 +455,9 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                 distributeEqually(Object.keys(distribution), validCount);
             }
             showToast(`Planilha "${file.name}" carregada: ${validCount.toLocaleString('pt-BR')} contatos válidos!`);
+            if (analysis.contacts.length > 0) {
+                syncListToInfobip(file.name, analysis.contacts);
+            }
         } catch (err: any) {
             alert(`Erro ao ler planilha: ${err.message}`);
         } finally {
@@ -390,8 +468,12 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
 
     const handleDownloadListCsv = () => {
         if (contacts.length === 0) return;
-        const rows = contacts.map(c => ({ Telefone: c.phone, Nome: c.name || '', ...(c.rawRow || {}) }));
-        const csvKeys = Object.keys(rows[0]);
+        const rows = contacts.map(c => ({
+            Telefone: getContactPhone(c),
+            Nome: getContactName(c),
+            ...c
+        }));
+        const csvKeys = Array.from(new Set(rows.flatMap(r => Object.keys(r))));
         const csv = [
             csvKeys.join(';'),
             ...rows.map(r => csvKeys.map(k => `"${String((r as any)[k] ?? '').replace(/"/g, '""')}"`).join(';'))
@@ -481,19 +563,20 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
         if (!file) return;
         setIsUploadingMedia(true);
         try {
-            const res = await api.uploadMediaFile(file);
+            const res = await api.uploadMedia(file);
             if (res.success && res.url) {
                 const saved = mediaStorage.saveMedia({
                     name: file.name,
+                    originalName: file.name,
                     url: res.url,
                     type: file.type.startsWith('video') ? 'video' : (file.type.startsWith('image') ? 'image' : 'document'),
-                    size: file.size
+                    size: `${(file.size / 1024).toFixed(1)} KB`
                 });
                 setHostedMedia(mediaStorage.getAllMedia());
                 setUnifiedContent(prev => ({ ...prev, mediaUrl: saved.url }));
                 showToast(`Mídia "${file.name}" hospedada e selecionada!`);
             } else {
-                alert(res.error || 'Erro ao enviar mídia.');
+                alert('Erro ao enviar mídia.');
             }
         } catch (err: any) {
             alert(`Erro ao enviar mídia: ${err.message}`);
@@ -741,9 +824,11 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                 cursor += slice.length;
 
                 for (const c of slice) {
+                    const destPhone = getContactPhone(c);
+                    if (!destPhone) continue;
                     messages.push({
                         from: sender,
-                        to: c.phone,
+                        to: destPhone,
                         content: {
                             templateName: t.name,
                             templateData: buildTemplateData(t, c),
@@ -866,18 +951,18 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                             <option value="">Importar de Upload Clientes (Opcional)...</option>
                             {submissions.slice(0, 30).map(s => (
                                 <option key={String(s.id)} value={String(s.id)}>
-                                    {s.clientName || 'Cliente'} — {s.fileName || 'Lista'} ({(s.contacts?.length || 0).toLocaleString('pt-BR')} contatos)
+                                    {s.client_name || s.profile_name || 'Cliente'} — {s.fileName || s.campaign_name || 'Lista'} ({(s.contacts?.length || 0).toLocaleString('pt-BR')} contatos)
                                 </option>
                             ))}
                         </select>
                         <button
                             type="button"
-                            onClick={loadInitialData}
+                            onClick={() => loadInitialData(true)}
                             className="btn-secondary"
                             style={{ height: '34px', fontSize: '12.5px', padding: '0 10px', borderRadius: '7px' }}
                         >
                             <RefreshCw size={13} className={isLoadingTemplates ? 'animate-spin' : ''} />
-                            Atualizar
+                            Atualizar Infobip
                         </button>
                     </div>
                 </div>
@@ -928,21 +1013,21 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                             border: '1px solid #e2e8f0'
                         }}>
                             <div style={{ background: '#ffffff', borderRadius: '8px', padding: '8px', fontSize: '12px', color: '#1e293b' }}>
-                                {selectedSubmission.mediaUrl && (
+                                {(selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url) && (
                                     <div style={{ marginBottom: '6px', borderRadius: '6px', overflow: 'hidden', background: '#0f172a', textAlign: 'center' }}>
-                                        {/\.(mp4|webm|mov)(\?|$)/i.test(selectedSubmission.mediaUrl) ? (
-                                            <video src={selectedSubmission.mediaUrl} style={{ width: '100%', maxHeight: '130px', objectFit: 'cover' }} controls />
+                                        {/\.(mp4|webm|mov)(\?|$)/i.test(selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url || '') ? (
+                                            <video src={selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url} style={{ width: '100%', maxHeight: '130px', objectFit: 'cover' }} controls />
                                         ) : (
-                                            <img src={selectedSubmission.mediaUrl} alt="Mídia" style={{ width: '100%', maxHeight: '130px', objectFit: 'cover' }} />
+                                            <img src={selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url} alt="Mídia" style={{ width: '100%', maxHeight: '130px', objectFit: 'cover' }} />
                                         )}
                                     </div>
                                 )}
                                 <div style={{ whiteSpace: 'pre-wrap', lineHeight: 1.4 }}>
-                                    {selectedSubmission.messageCopy || selectedSubmission.campaignTitle || 'Sem prévia de texto'}
+                                    {selectedSubmission.ad_copy || selectedSubmission.ads?.[0]?.ad_copy || selectedSubmission.campaign_name || 'Sem prévia de texto'}
                                 </div>
-                                {selectedSubmission.targetUrl && (
+                                {(selectedSubmission.button_link || selectedSubmission.ads?.[0]?.button_link) && (
                                     <div style={{ marginTop: '8px', paddingTop: '6px', borderTop: '1px solid #f1f5f9', textAlign: 'center', color: '#0284c7', fontWeight: 600 }}>
-                                        🔗 {selectedSubmission.buttonText || 'Saiba mais'}
+                                        🔗 Saiba mais
                                     </div>
                                 )}
                             </div>
@@ -961,23 +1046,23 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                                     </button>
                                 </div>
                             </div>
-                            {selectedSubmission.mediaUrl && (
+                            {(selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url) && (
                                 <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', padding: '6px 0', borderBottom: '1px solid #f1f5f9' }}>
                                     <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: '500px' }}>
-                                        <strong style={{ color: '#64748b', marginRight: '10px' }}>Mídia:</strong> {selectedSubmission.mediaUrl}
+                                        <strong style={{ color: '#64748b', marginRight: '10px' }}>Mídia:</strong> {selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url}
                                     </span>
-                                    <a href={selectedSubmission.mediaUrl} target="_blank" rel="noreferrer" className="btn-secondary" style={{ height: '26px', fontSize: '11.5px', padding: '0 8px', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
+                                    <a href={selectedSubmission.media_url || selectedSubmission.ads?.[0]?.media_url} target="_blank" rel="noreferrer" className="btn-secondary" style={{ height: '26px', fontSize: '11.5px', padding: '0 8px', textDecoration: 'none', display: 'inline-flex', alignItems: 'center', gap: '4px' }}>
                                         Abrir
                                     </a>
                                 </div>
                             )}
-                            {selectedSubmission.targetUrl && (
+                            {(selectedSubmission.button_link || selectedSubmission.ads?.[0]?.button_link) && (
                                 <div style={{ padding: '6px 0', borderBottom: '1px solid #f1f5f9' }}>
-                                    <strong style={{ color: '#64748b', marginRight: '10px' }}>Link:</strong> {selectedSubmission.targetUrl}
+                                    <strong style={{ color: '#64748b', marginRight: '10px' }}>Link:</strong> {selectedSubmission.button_link || selectedSubmission.ads?.[0]?.button_link}
                                 </div>
                             )}
                             <div style={{ padding: '6px 0' }}>
-                                <strong style={{ color: '#64748b', marginRight: '10px' }}>Empresa / Cliente:</strong> {selectedSubmission.clientName || 'Não informado'}
+                                <strong style={{ color: '#64748b', marginRight: '10px' }}>Empresa / Cliente:</strong> {selectedSubmission.client_name || selectedSubmission.profile_name || 'Não informado'} {selectedSubmission.ddd ? `(DDD ${selectedSubmission.ddd})` : ''}
                             </div>
                         </div>
                     </div>
@@ -1170,6 +1255,38 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                                     </div>
                                     <div style={{ fontSize: '12.5px', color: '#334155', fontWeight: 500 }}>
                                         <strong style={{ color: '#059669' }}>{listStats.valid.toLocaleString('pt-BR')} válidos</strong>, {listStats.invalid.toLocaleString('pt-BR')} inválidos, {listStats.duplicates.toLocaleString('pt-BR')} duplicados, {listStats.unsubscribed} retirados por descadastro
+                                    </div>
+                                    {/* Status de sincronização automática da lista na Infobip People */}
+                                    <div style={{
+                                        display: 'flex',
+                                        alignItems: 'center',
+                                        justifyContent: 'space-between',
+                                        gap: '8px',
+                                        flexWrap: 'wrap',
+                                        padding: '8px 10px',
+                                        borderRadius: '7px',
+                                        background: infobipListSync.status === 'SYNCED' ? '#ecfdf5' : (infobipListSync.status === 'ERROR' ? '#fef2f2' : '#eff6ff'),
+                                        border: `1px solid ${infobipListSync.status === 'SYNCED' ? '#a7f3d0' : (infobipListSync.status === 'ERROR' ? '#fecaca' : '#bfdbfe')}`,
+                                        fontSize: '12px'
+                                    }}>
+                                        <span style={{
+                                            fontWeight: 600,
+                                            color: infobipListSync.status === 'SYNCED' ? '#065f46' : (infobipListSync.status === 'ERROR' ? '#b91c1c' : '#1e40af')
+                                        }}>
+                                            {infobipListSync.status === 'SYNCING' && `⏳ Enviando ${contacts.length.toLocaleString('pt-BR')} contatos automaticamente para a Infobip...`}
+                                            {infobipListSync.status === 'SYNCED' && `✅ Lista enviada para a Infobip (${Number(infobipListSync.syncedCount || 0).toLocaleString('pt-BR')} contatos • Tag: ${infobipListSync.tag})`}
+                                            {infobipListSync.status === 'ERROR' && `⚠️ Falha ao enviar lista para Infobip People: ${infobipListSync.error}`}
+                                            {infobipListSync.status === 'IDLE' && 'Lista pronta para sincronizar com a Infobip'}
+                                        </span>
+                                        <button
+                                            type="button"
+                                            disabled={infobipListSync.status === 'SYNCING'}
+                                            onClick={() => syncListToInfobip(listName, contacts)}
+                                            className="btn-secondary"
+                                            style={{ height: '26px', fontSize: '11.5px', padding: '0 8px' }}
+                                        >
+                                            {infobipListSync.status === 'SYNCING' ? 'Enviando...' : 'Reenviar p/ Infobip'}
+                                        </button>
                                     </div>
                                     {headers.length > 0 && (
                                         <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap', alignItems: 'center' }}>
@@ -2042,14 +2159,20 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
                                         <th style={{ padding: '6px' }}>#</th>
                                         <th style={{ padding: '6px' }}>Telefone</th>
                                         <th style={{ padding: '6px' }}>Nome</th>
+                                        {headers.filter(h => !['telefone', 'nome', 'phone', 'name'].includes(h.toLowerCase())).slice(0, 4).map(h => (
+                                            <th key={h} style={{ padding: '6px' }}>{h}</th>
+                                        ))}
                                     </tr>
                                 </thead>
                                 <tbody>
                                     {contacts.slice(0, 100).map((c, i) => (
                                         <tr key={i} style={{ borderBottom: '1px solid #f1f5f9' }}>
                                             <td style={{ padding: '6px', color: '#94a3b8' }}>{i + 1}</td>
-                                            <td style={{ padding: '6px', fontWeight: 600 }}>{c.phone}</td>
-                                            <td style={{ padding: '6px' }}>{c.name || '-'}</td>
+                                            <td style={{ padding: '6px', fontWeight: 600 }}>{getContactPhone(c) || '-'}</td>
+                                            <td style={{ padding: '6px' }}>{getContactName(c) || '-'}</td>
+                                            {headers.filter(h => !['telefone', 'nome', 'phone', 'name'].includes(h.toLowerCase())).slice(0, 4).map(h => (
+                                                <td key={h} style={{ padding: '6px', color: '#475569' }}>{c[h] || '-'}</td>
+                                            ))}
                                         </tr>
                                     ))}
                                 </tbody>
@@ -2067,3 +2190,4 @@ export const QuickDispatchWizard: React.FC<QuickDispatchProps> = ({ onNavigateTo
     );
 };
 export default QuickDispatchWizard;
+

@@ -3649,6 +3649,86 @@ const server = http.createServer(async (req, res) => {
     }
   }
 
+  // Etapa 2: Enviar/Sincronizar lista de contatos automaticamente para Infobip People (POST /people/2/persons/batch)
+  if (pathname === '/api/quick-dispatches/sync-list-infobip' && req.method === 'POST') {
+    try {
+      const currentUser = authenticateToken(req);
+      const body = await parseJsonBody(req);
+      const rawListName = String(body.listName || 'lista_disparo').trim();
+      const contacts = Array.isArray(body.contacts) ? body.contacts : [];
+      if (contacts.length === 0) {
+        return sendError('Nenhum contato informado para envio à Infobip.', 400);
+      }
+
+      const cleanTag = rawListName
+        .replace(/\.[^.]+$/, '')
+        .normalize('NFD').replace(/[\u0300-\u036f]/g, '')
+        .replace(/[^a-zA-Z0-9_-]+/g, '_')
+        .replace(/^_+|_+$/g, '')
+        .slice(0, 40) || 'lista_disparo';
+      const nowD = new Date();
+      const dateSuffix = `${String(nowD.getDate()).padStart(2, '0')}${String(nowD.getMonth() + 1).padStart(2, '0')}`;
+      const listTag = `${cleanTag}_${dateSuffix}`;
+
+      const BATCH_SIZE = 500;
+      let syncedCount = 0;
+      let failedBatches = 0;
+      let lastError = null;
+
+      for (let i = 0; i < contacts.length; i += BATCH_SIZE) {
+        const chunk = contacts.slice(i, i + BATCH_SIZE);
+        const people = [];
+        for (const c of chunk) {
+          let phone = String(c?.telefone || c?.phone || '').replace(/\D/g, '');
+          if (phone.length < 8) continue;
+          if (phone.length === 10 || phone.length === 11) phone = '55' + phone;
+          const firstName = String(c?.nome || c?.name || 'Contato').trim().slice(0, 60);
+          people.push({
+            firstName: firstName || 'Contato',
+            contactInformation: {
+              phone: [{ number: phone }]
+            },
+            tags: [listTag]
+          });
+        }
+        if (people.length === 0) continue;
+
+        try {
+          const resBatch = await postJson(INFOBIP_BASE_URL, '/people/2/persons/batch', INFOBIP_API_KEY, { people });
+          if (resBatch && typeof resBatch.statusCode === 'number' && resBatch.statusCode >= 200 && resBatch.statusCode < 300) {
+            syncedCount += people.length;
+          } else {
+            failedBatches++;
+            lastError = resBatch?.requestError?.serviceException?.text || resBatch?.message || resBatch?.raw || `HTTP ${resBatch?.statusCode}`;
+            console.warn(`[QuickDispatch] Infobip People batch falhou (HTTP ${resBatch?.statusCode}):`, lastError);
+          }
+        } catch (batchErr) {
+          failedBatches++;
+          lastError = batchErr.message;
+        }
+      }
+
+      await recordAuditLog(currentUser?.id, currentUser?.name, 'QUICK_DISPATCH_SYNC_INFOBIP_LIST', 'quick_dispatches', {
+        listName: rawListName,
+        listTag,
+        totalContacts: contacts.length,
+        syncedCount,
+        failedBatches
+      }, clientIp).catch(() => {});
+
+      return sendJson({
+        success: syncedCount > 0 || failedBatches === 0,
+        tag: listTag,
+        totalContacts: contacts.length,
+        syncedCount,
+        failedBatches,
+        error: syncedCount === 0 && lastError ? lastError : null
+      });
+    } catch (err) {
+      return sendError(err.message, err.status || 500);
+    }
+  }
+
   // Etapa 6: Enviar mensagem de teste real via API oficial Infobip
   if (pathname === '/api/quick-dispatches/send-test' && req.method === 'POST') {
     try {
